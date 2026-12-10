@@ -26,6 +26,8 @@ APP_VERSION := 2.0.4
 ARCH     := $(SWITCH2_CPU) -mtp=soft -fPIE
 CFLAGS   := -g -Wall -Wextra -Wno-unused-parameter -O2 -ffunction-sections -fdata-sections \
             $(ARCH) $(CPPFLAGS) -I$(LIBNX)/include -DVERSION=\"v$(APP_VERSION)\" -DNDEBUG
+# Bring-up: log every overlay switch to /kaihen/ovl-loader.log (each line an SD write)
+#CFLAGS  += -DOVLL_VERBOSE=1
 ASFLAGS  := -g $(ARCH)
 LDFLAGS  := -specs=$(LIBNX)/switch.specs -g $(ARCH) -Wl,-Map,$(BUILD)/$(TARGET).map
 # libounce without mimalloc (see <kaihen/plugin.h>).

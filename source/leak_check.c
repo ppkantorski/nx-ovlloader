@@ -80,13 +80,6 @@ void hbloaderTakeSnapshot(const HbloaderProcessQueries *queries, uint64_t exclud
     readMemoryMap(queries, excluded_begin, excluded_end, out);
 }
 
-static bool containsBlock(const HbloaderSnapshot *snapshot, const HbloaderMemoryBlock *block) {
-    for (uint32_t i = 0; i < snapshot->block_count; i++) {
-        if (sameBlock(&snapshot->blocks[i], block))
-            return true;
-    }
-    return false;
-}
 
 void hbloaderCompareSnapshots(const HbloaderSnapshot *before, const HbloaderSnapshot *after,
                               HbloaderLeakReport *out) {
@@ -103,9 +96,16 @@ void hbloaderCompareSnapshots(const HbloaderSnapshot *before, const HbloaderSnap
     out->map_compared = before->map_complete && after->map_complete;
     if (!out->map_compared)
         return;
+    /* Both maps are in address order and their blocks do not overlap (readMemoryMap
+     * walks the address space upwards), so one pass over both finds the blocks of the
+     * new map that the old one lacks: a block is in the old map only if the old map
+     * has one at the same address. O(n + m), not O(n * m). */
+    uint32_t j = 0;
     for (uint32_t i = 0; i < after->block_count; i++) {
         const HbloaderMemoryBlock *block = &after->blocks[i];
-        if (containsBlock(before, block))
+        while (j < before->block_count && before->blocks[j].address < block->address)
+            j++;
+        if (j < before->block_count && sameBlock(&before->blocks[j], block))
             continue;
         out->changed_blocks++;
         /* The first changed block that is mapped says the most: an unmapped

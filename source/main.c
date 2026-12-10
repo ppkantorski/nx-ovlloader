@@ -27,8 +27,8 @@
 #include <kaihen/plugin.h>
 
 static const char MenuPath[] = "sdmc:/switch/.overlays/ovlmenu.ovl";
-// What the last overlay left behind; hbmenu's loader uses
-// /kaihen/nro-cleanup.txt, so overlays report elsewhere.
+// The last overlay that left something behind (threads, memory, mappings), written
+// only then; hbmenu's loader uses /kaihen/nro-cleanup.txt, so overlays report elsewhere.
 static const char CleanupStatusPath[] = "/kaihen/ovl-cleanup.txt";
 static const char HeapConfigPath[] = "/config/nx-ovlloader/heap_size.bin";
 static const char ExitFlagPath[] = "/config/nx-ovlloader/exit_flag.bin";
@@ -89,6 +89,14 @@ static void ovlLog(const char* fmt, ...) {
     ovlLogV(fmt, ap);
     va_end(ap);
 }
+
+// Every overlay switch, for bring-up: each line costs an SD open, write and flush, so
+// only with -DOVLL_VERBOSE=1. Failures are logged with ovlLog either way.
+#ifdef OVLL_VERBOSE
+#define ovlTrace(...) ovlLog(__VA_ARGS__)
+#else
+#define ovlTrace(...) ((void)0)
+#endif
 
 static u8 g_nro_stack[0x100000] __attribute__((aligned(16)));
 
@@ -165,16 +173,13 @@ static Result readImage(FsFileSystem* sd, const char* path, u8* staging, size_t 
         }
     }
     if (R_SUCCEEDED(rc)) {
-        for (u64 offset = 0; offset < header->size; offset += 0x10000) {
-            const u64 size = header->size - offset < 0x10000 ? header->size - offset : 0x10000;
-            rc = fsFileRead(&file, offset, staging + offset, size, FsReadOption_None, &count);
-            if (R_FAILED(rc)) {
-                break;
-            }
-            if (count != size) {
-                rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
-                break;
-            }
+        // The rest of the image in one read (the start and header are in already), as
+        // nx-ovlloader on Switch 1 reads it: one FS request, not one per 64 KB.
+        const u64 offset = sizeof(NroStart) + sizeof(NroHeader);
+        const u64 size = header->size - offset;
+        rc = fsFileRead(&file, offset, staging + offset, size, FsReadOption_None, &count);
+        if (R_SUCCEEDED(rc) && count != size) {
+            rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
         }
     }
     fsFileClose(&file);
@@ -244,9 +249,14 @@ static Result mapImage(void* opaque, const char* path, HbloaderMappedImage* out)
     rc = ldrRoLoadNro(&platform->mapped_entry, (u64)(platform->staging),
                       header.size, (u64)(platform->staging + header.size),
                       header.bss_size);
-    ovlLog("map %s: size=0x%x bss=0x%x rc=%08X entry=0x%llx", path,
-           (unsigned)header.size, (unsigned)header.bss_size,
-           (unsigned)rc, (unsigned long long)platform->mapped_entry);
+    if (R_FAILED(rc)) {
+        ovlLog("map %s failed: size=0x%x bss=0x%x rc=%08X", path,
+               (unsigned)header.size, (unsigned)header.bss_size, (unsigned)rc);
+    } else {
+        ovlTrace("map %s: size=0x%x bss=0x%x entry=0x%llx", path,
+                 (unsigned)header.size, (unsigned)header.bss_size,
+                 (unsigned long long)platform->mapped_entry);
+    }
     if (R_SUCCEEDED(rc)) {
         out->entry = platform->mapped_entry;
         out->owner = platform;
@@ -305,17 +315,19 @@ static bool sameBlock(const HbloaderMemoryBlock* a, const HbloaderMemoryBlock* b
         a->ipc_references == b->ipc_references && a->device_references == b->device_references;
 }
 
-// Appends each block of the current map that the baseline does not have.
+// Appends each block of the current map that the baseline does not have. Both maps
+// are in address order and their blocks do not overlap, so one pass over both finds
+// them (a block is known only if the baseline has one at the same address).
 static int appendChangedBlocks(char* text, size_t capacity, int length) {
     const u32 MaxListed = 32;
     u32 listed = 0;
+    u32 old = 0;
     for (u32 index = 0; index < g_current.block_count && listed < MaxListed; index++) {
         const HbloaderMemoryBlock* block = &g_current.blocks[index];
-        bool known = false;
-        for (u32 old = 0; old < g_baseline.block_count && !known; old++) {
-            known = sameBlock(block, &g_baseline.blocks[old]);
+        while (old < g_baseline.block_count && g_baseline.blocks[old].address < block->address) {
+            old++;
         }
-        if (known) {
+        if (old < g_baseline.block_count && sameBlock(block, &g_baseline.blocks[old])) {
             continue;
         }
         const int added = snprintf(text + length, capacity - length,
@@ -393,7 +405,11 @@ static void checkAfterReturn(CleanPlatform* platform) {
     takeSnapshot(&g_current);
     HbloaderLeakReport leaks;
     hbloaderCompareSnapshots(&g_baseline, &g_current, &leaks);
-    writeCleanupStatus(&platform->sd, platform->loaded_path, &leaks);
+    // Written only for an overlay that left something behind, so a clean switch costs
+    // no SD writes; the file keeps the last such overlay's record.
+    if (hbloaderLeakFound(&leaks) || g_last_parked_threads != 0 || g_closed_thread_handles != 0) {
+        writeCleanupStatus(&platform->sd, platform->loaded_path, &leaks);
+    }
 }
 
 // Unmaps the JIT code that the returned overlay left executable. Its source pages
@@ -417,7 +433,7 @@ static Result releaseNros(void) {
     Result rc = serviceDispatchInOut(ldrRoGetServiceSession(),
                                       KaihenRoCommand_ReleaseNros,
                                       pid_placeholder, released, .in_send_pid = true);
-    ovlLog("release nros: rc=%08X count=%llu", (unsigned)rc, (unsigned long long)released);
+    ovlTrace("release nros: rc=%08X count=%llu", (unsigned)rc, (unsigned long long)released);
     return rc;
 }
 
@@ -647,13 +663,15 @@ static Result unloadImage(void* opaque, const HbloaderMappedImage* image) {
     g_closed_thread_handles = 0;
     g_last_parked_threads = 0;
     g_exit_reason[0] = '\0';
-    takeSnapshot(&g_current);
-    ovlLog("unload: free threads %llu, %llu before the first overlay",
-           (unsigned long long)(g_current.free_threads),
-           (unsigned long long)(g_baseline.free_threads));
+#ifdef OVLL_VERBOSE
+    takeSnapshot(&g_current);   // (only for this line: checkAfterReturn takes its own)
+    ovlTrace("unload: free threads %llu, %llu before the first overlay",
+             (unsigned long long)(g_current.free_threads),
+             (unsigned long long)(g_baseline.free_threads));
+#endif
     const NroThreads threads = handleNroThreads();
-    ovlLog("unload: threads running=%u parked=%u closed=%u unreleased=%u",
-           threads.running, threads.parked, threads.closed, threads.unreleased);
+    ovlTrace("unload: threads running=%u parked=%u closed=%u unreleased=%u",
+             threads.running, threads.parked, threads.closed, threads.unreleased);
     g_closed_thread_handles = threads.closed;
     g_last_parked_threads = threads.parked;
     g_parked_threads += threads.parked;
@@ -672,8 +690,8 @@ static Result unloadImage(void* opaque, const HbloaderMappedImage* image) {
     }
 
     Result rc = releaseJitCode();
-    ovlLog("release jit code: rc=%08X", (unsigned)rc);
     if (R_FAILED(rc)) {
+        ovlLog("release jit code failed: rc=%08X", (unsigned)rc);
         return rc;
     }
 
@@ -832,7 +850,7 @@ static Result runOverlays(Service* hen) {
             }
             continue;
         }
-        ovlLog("overlay returned: result=%u", ran.result);
+        ovlTrace("overlay returned: result=%u", ran.result);
         if (exitRequested()) {
             ovlLog("graceful exit requested");
             break;
