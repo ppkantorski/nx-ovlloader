@@ -23,7 +23,7 @@
  *   Note: Please be aware that this notice cannot be altered or removed. It is a part
  *   of the project's documentation and must remain intact.
  *
- *  Licensed under ISC (see LICENSE.md)
+ *  Licensed under ISC
  *  Copyright (c) 2017-2018 nx-hbloader Authors
  *  Copyright (c) 2020-2023 WerWolv
  *  Copyright (c) 2024-2026 ppkantorski
