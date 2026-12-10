@@ -1,537 +1,1009 @@
+// SPDX-License-Identifier: ISC
+//
+// nx-ovlloader: overlay NRO loader for Switch 2, built as a kaiHEN plugin
+// (/kaihen/plugins/ovll.nso). Chainloads sdmc:/switch/.overlays/ovlmenu.ovl.
+//
+// Packaging/startup mirrors kaihen-ftpd-plugin: a plain NSO via elf2nso with
+// no custom NPDM (ns2jb cannot use one), pluginRuntimeInitialize() plus empty
+// __appInit/__appExit, and link order -lkaihen_plugin -lounce_core.
+//
+// NROs are mapped the same way ounce-hbloader maps them: the file is staged
+// in heap and mapped with ldrRoLoadNro, entered with hbloaderSwitch2Enter,
+// and released with KaihenRoCommand_ReleaseJitCode + ldrRoUnloadNro, with
+// leftover-thread parking between loads. Per-NRO process, FS and SM handles
+// come from a HEN homebrew session opened through RO, exactly like hbloader.
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+
 #include <switch.h>
 
-#include <stdlib.h>
-#include <string.h>
-#include <fcntl.h>
-#include <unistd.h>
+#include "config.h"
+#include "cycle.h"
+#include "entry.h"
+#include "leak_check.h"
+#include <kaihen.h>
+#include <kaihen/plugin.h>
 
-#define DEFAULT_NRO "sdmc:/switch/.overlays/ovlmenu.ovl"
-#define HEAP_CONFIG_PATH "/config/nx-ovlloader/heap_size.bin"
-#define EXIT_FLAG_PATH   "/config/nx-ovlloader/exit_flag.bin"
-#define RELOAD_FLAG_PATH "/config/nx-ovlloader/reload_flag.bin"
+static const char MenuPath[] = "sdmc:/switch/.overlays/ovlmenu.ovl";
+// What the last overlay left behind; hbmenu's loader uses
+// /kaihen/nro-cleanup.txt, so overlays report elsewhere.
+static const char CleanupStatusPath[] = "/kaihen/ovl-cleanup.txt";
+static const char HeapConfigPath[] = "/config/nx-ovlloader/heap_size.bin";
+static const char ExitFlagPath[] = "/config/nx-ovlloader/exit_flag.bin";
+static const char ReloadFlagPath[] = "/config/nx-ovlloader/reload_flag.bin";
+// Loader-owned newlib heap; the rest of __nx_heap_size stages overlay files.
+#define LoaderHeapBytes ((size_t)0x200000)
+#define PageSize ((size_t)0x1000)
+// The syscalls that the game's policy allows (the ACI0 kernel capabilities of
+// the game package's main.npdm): 0x01-0x29, 0x2c, 0x2d, 0x32-0x36 and 0x80.
+// Bit n of word n / 64. libnx code chooses its paths from these hints, for
+// example jitCreate; a hinted syscall that the policy forbids ends the process.
+static const u64 GameSyscallHints[3] = {
+    UINT64_C(0x007c33fffffffffe),
+    0,
+    UINT64_C(0x1),
+};
+#define RetrySleepNs 1000000000ULL
+#define HenPollSleepNs 100000000ULL
 
-const char g_noticeText[] =
+// Boot log for bring-up: truncated at plugin start, appended afterwards.
+// The loader also writes /kaihen/ovl-cleanup.txt (leak reports) per unload.
+static const char LoaderLogPath[] = "/kaihen/ovl-loader.log";
+
+static FsFileSystem g_logFs;
+static bool g_logFsOpen = false;
+
+static void ovlLogV(const char* fmt, va_list ap) {
+    if (!g_logFsOpen)
+        return;
+    char line[256];
+    int n = vsnprintf(line, sizeof(line) - 2, fmt, ap);
+    if (n < 0)
+        return;
+    size_t len = strlen(line);
+    if (len > sizeof(line) - 2)
+        len = sizeof(line) - 2;
+    line[len++] = '\n';
+    line[len] = '\0';
+
+    FsFile f;
+    Result rc = fsFsOpenFile(&g_logFs, LoaderLogPath, FsOpenMode_Write | FsOpenMode_Append, &f);
+    if (R_FAILED(rc)) {
+        if (R_FAILED(fsFsCreateFile(&g_logFs, LoaderLogPath, 0, 0)))
+            return;
+        rc = fsFsOpenFile(&g_logFs, LoaderLogPath, FsOpenMode_Write | FsOpenMode_Append, &f);
+        if (R_FAILED(rc))
+            return;
+    }
+    s64 size = 0;
+    if (R_SUCCEEDED(fsFileGetSize(&f, &size)) && size >= 0)
+        fsFileWrite(&f, (u64)size, line, len, FsWriteOption_Flush);
+    fsFileClose(&f);
+}
+
+static void ovlLog(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    ovlLogV(fmt, ap);
+    va_end(ap);
+}
+
+static u8 g_nro_stack[0x100000] __attribute__((aligned(16)));
+
+// The loader's half of the thread's TLS (0x100..0x200), which holds libnx's
+// ThreadVars: the reent and thread pointers. An overlay built with libnx's
+// runtime replaces them with its own, so restore the loader's after each
+// overlay returns, as upstream nx-hbloader does (its source/main.c).
+#define SavedTlsOffset 0x100
+#define SavedTlsSize 0x100
+static u8 g_saved_tls[SavedTlsSize];
+static u8* g_heap_base = NULL;
+static size_t g_heap_size = 0;
+static u128 g_userIdStorage = 0;
+// Last heap_size.bin contents seen; a change reloads the overlay.
+static u64 g_seenHeapConfig = 0;
+// HEN graceful-exit support: the plugin publishes a service so HEN can ask it
+// to close, and waits on this event before tearing down the current overlay.
+static PluginService g_pluginService;
+static bool g_pluginServiceStarted = false;
+static Handle g_exitEvent = INVALID_HANDLE;
+
+static const char g_noticeText[] =
     "nx-ovlloader " VERSION "\0"
     "What gives an idea power? Its origin? Its truth? Its reach? No. Its ability to collapse, reassemble, and still mean the same thing.";
 
-static char g_argv[1024];
-static char g_nextArgv[1024];
-static char g_nextNroPath[512];
-u64  g_nroAddr = 0;
-static u64  g_nroSize = 0;
-static NroHeader g_nroHeader;
+static size_t pageAlign(size_t size) {
+    return (size + PageSize - 1) & ~(PageSize - 1);
+}
 
-static u64 g_appletHeapSize = 0;
-static u64 g_appletHeapReservationSize = 0;
+static Result getHomebrewSession(Service* out) {
+    return kaihenOpenHomebrewSession(ldrRoGetServiceSession(), out);
+}
 
-static u128 g_userIdStorage;
+static Result openSdFilesystem(Handle root, FsFileSystem* out) {
+    Service service = {0};
+    serviceCreate(&service, root);
+    service.own_handle = false;
+    return serviceDispatch(&service, 18, .out_num_objects = 1, .out_objects = &out->s);
+}
 
-static u8 g_savedTls[0x100];
+static Result readImage(FsFileSystem* sd, const char* path, u8* staging, size_t capacity,
+                 NroHeader* header) {
+    const char* sd_path = path;
+    if (strncmp(path, "sdmc:/", 6) == 0) {
+        sd_path = path + 5;
+    } else if (path[0] != '/') {
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+    FsFile file = {0};
+    Result rc = fsFsOpenFile(sd, sd_path, FsOpenMode_Read, &file);
+    if (R_FAILED(rc)) {
+        return rc;
+    }
 
-// Minimize fs resource usage
-u32 __nx_fs_num_sessions = 1;
-u32 __nx_fsdev_direntry_cache_size = 1;
-bool __nx_fsdev_support_cwd = false;
+    s64 file_size = 0;
+    rc = fsFileGetSize(&file, &file_size);
+    if (R_SUCCEEDED(rc) && file_size < (s64)(sizeof(NroStart) + sizeof(NroHeader))) {
+        rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
 
-// Used by trampoline.s
-Result g_lastRet = 0;
+    u64 count = 0;
+    if (R_SUCCEEDED(rc)) {
+        rc = fsFileRead(&file, 0, staging, sizeof(NroStart) + sizeof(NroHeader), FsReadOption_None, &count);
+        if (R_SUCCEEDED(rc) && count != sizeof(NroStart) + sizeof(NroHeader)) {
+            rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        }
+    }
+    if (R_SUCCEEDED(rc)) {
+        memcpy(header, staging + sizeof(NroStart), sizeof(*header));
+        if (header->magic != NROHEADER_MAGIC || !header->size ||
+            header->size > (u64)(file_size) || header->size > capacity ||
+            (header->size | header->bss_size) & (PageSize - 1)) {
+            rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        }
+    }
+    if (R_SUCCEEDED(rc)) {
+        for (u64 offset = 0; offset < header->size; offset += 0x10000) {
+            const u64 size = header->size - offset < 0x10000 ? header->size - offset : 0x10000;
+            rc = fsFileRead(&file, offset, staging + offset, size, FsReadOption_None, &count);
+            if (R_FAILED(rc)) {
+                break;
+            }
+            if (count != size) {
+                rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+                break;
+            }
+        }
+    }
+    fsFileClose(&file);
+    return rc;
+}
 
-extern void* __stack_top;
-#define STACK_SIZE 0x10000
+//--------------------------------------------------------------------------
+// heap_size.bin / exit_flag.bin / reload_flag.bin (Ultrahand compatibility)
+//--------------------------------------------------------------------------
 
-// Cache file system handle globally - performance improvement
-static FsFileSystem g_sdmc;
-static bool g_sdmc_initialized = false;
+static bool readU64File(FsFileSystem* sd, const char* path, u64* out) {
+    FsFile file = {0};
+    if (R_FAILED(fsFsOpenFile(sd, path, FsOpenMode_Read, &file))) {
+        return false;
+    }
+    u64 got = 0;
+    Result rc = fsFileRead(&file, 0, out, sizeof(*out), FsReadOption_None, &got);
+    fsFileClose(&file);
+    return R_SUCCEEDED(rc) && got == sizeof(*out);
+}
 
-// Atomic loading flag to prevent concurrent loads
-static _Atomic bool g_loading = false;
+static bool isValidHeapSize(u64 size) {
+    const u64 twoMB = 0x200000;
+    return size != 0 && size != twoMB && size % twoMB == 0;
+}
 
-// Rotating address strategy: increment within 64GB-256GB range
-// Provides predictable fast mapping while respecting 38-bit address space limit (256GB)
-static u64 s_nextMapAddr = 0x1000000000ull;
-static const u64 ADDR_LIMIT = 0x4000000000ull;  // 256GB limit
+// Consumes a transient flag file. Returns true when the flag was present.
+static bool consumeFlag(FsFileSystem* sd, const char* path) {
+    FsFile file = {0};
+    if (R_FAILED(fsFsOpenFile(sd, path, FsOpenMode_Read, &file))) {
+        return false;
+    }
+    fsFileClose(&file);
+    fsFsDeleteFile(sd, path);
+    return true;
+}
 
-// Cache HOS version - firmware version doesn't change without reboot
-static u64 s_hosVersion = 0;
+// Zero-initialised: INVALID_HANDLE is 0.
+typedef struct CleanPlatform {
+    Service* hen;
+    FsFileSystem sd;
+    char loaded_path[HBLOADER_NEXT_PATH_BYTES];
+    Handle process;
+    Handle sm;
+    Handle nro_root;
+    u8* staging;
+    size_t capacity;
+    size_t occupied;
+    u64 mapped_entry;
+} CleanPlatform;
 
-#define M EntryFlag_IsMandatory
+static Result mapImage(void* opaque, const char* path, HbloaderMappedImage* out) {
+    CleanPlatform* platform = (CleanPlatform*)opaque;
+    snprintf(platform->loaded_path, sizeof(platform->loaded_path), "%s", path);
+    NroHeader header = {0};
+    Result rc = readImage(&platform->sd, path, platform->staging, platform->capacity, &header);
+    if (R_FAILED(rc)) {
+        return rc;
+    }
 
-static ConfigEntry entries[] = {
-    { EntryType_MainThreadHandle,     0, {0, 0} },
-    { EntryType_ProcessHandle,        0, {0, 0} },
-    { EntryType_AppletType,           0, {AppletType_LibraryApplet, 0} },
-    { EntryType_OverrideHeap,         M, {0, 0} },
-    { EntryType_Argv,                 0, {0, 0} },
-    { EntryType_NextLoadPath,         0, {0, 0} },
-    { EntryType_LastLoadResult,       0, {0, 0} },
-    { EntryType_SyscallAvailableHint, 0, {0xffffffffffffffff, 0x9fc1fff0007ffff} },
-    { EntryType_RandomSeed,           0, {0, 0} },
-    { EntryType_UserIdStorage,        0, {(u64)(uintptr_t)&g_userIdStorage, 0} },
-    { EntryType_HosVersion,           0, {0, 0} },
-    { EntryType_EndOfList,            0, {(u64)(uintptr_t)g_noticeText, sizeof(g_noticeText)} }
-};
+    platform->occupied = pageAlign((size_t)(header.size) + header.bss_size);
+    if (platform->occupied >= platform->capacity) {
+        return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    }
+    memset(platform->staging + header.size, 0, header.bss_size);
+
+    rc = ldrRoLoadNro(&platform->mapped_entry, (u64)(platform->staging),
+                      header.size, (u64)(platform->staging + header.size),
+                      header.bss_size);
+    ovlLog("map %s: size=0x%x bss=0x%x rc=%08X entry=0x%llx", path,
+           (unsigned)header.size, (unsigned)header.bss_size,
+           (unsigned)rc, (unsigned long long)platform->mapped_entry);
+    if (R_SUCCEEDED(rc)) {
+        out->entry = platform->mapped_entry;
+        out->owner = platform;
+    }
+    return rc;
+}
+
+//-----------------------------------------------------------------------------
+// What an overlay left behind (from ounce-hbloader clean_main.cpp)
+//-----------------------------------------------------------------------------
+
+// The process before the first overlay, and after the last one returned.
+static HbloaderSnapshot g_baseline;
+static HbloaderSnapshot g_current;
+// Ended threads whose handles the last overlay left open and the loader closed.
+static u32 g_closed_thread_handles = 0;
+// Waiting threads that overlays left behind and the loader parked, in all and for
+// the last overlay. Each keeps its thread object until the process ends, so past
+// MaxParkedThreads the loader ends the process instead.
+static u32 g_parked_threads = 0;
+static u32 g_last_parked_threads = 0;
+#define MaxParkedThreads 32u
+// Why the loader ended the process over the last overlay's threads, for the
+// cleanup record. Empty when it did not.
+static char g_exit_reason[256];
+
+static u32 queryMemory(void* context, u64 address, HbloaderMemoryBlock* out) {
+    MemoryInfo info = {0};
+    u32 page = 0;
+    const Result rc = svcQueryMemory(&info, &page, address);
+    if (R_SUCCEEDED(rc)) {
+        *out = (HbloaderMemoryBlock){info.addr, info.size, info.type, info.attr, info.perm,
+                                     info.ipc_refcount, info.device_refcount};
+    }
+    return rc;
+}
+
+static u32 freeThreadCount(void* context, u64* out) {
+    return svcGetInfo(out, InfoType_FreeThreadCount, CUR_PROCESS_HANDLE, 0);
+}
+
+static u32 usedMemorySize(void* context, u64* out) {
+    return svcGetInfo(out, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+}
+
+static void takeSnapshot(HbloaderSnapshot* out) {
+    const HbloaderProcessQueries queries = {NULL, queryMemory, freeThreadCount, usedMemorySize};
+    const u64 loader_heap = (u64)(g_heap_base);
+    hbloaderTakeSnapshot(&queries, loader_heap, loader_heap + LoaderHeapBytes, out);
+}
+
+// Writes the check of the last overlay to the SD card, replacing the previous one.
+static bool sameBlock(const HbloaderMemoryBlock* a, const HbloaderMemoryBlock* b) {
+    return a->address == b->address && a->size == b->size && a->type == b->type &&
+        a->attributes == b->attributes && a->permission == b->permission &&
+        a->ipc_references == b->ipc_references && a->device_references == b->device_references;
+}
+
+// Appends each block of the current map that the baseline does not have.
+static int appendChangedBlocks(char* text, size_t capacity, int length) {
+    const u32 MaxListed = 32;
+    u32 listed = 0;
+    for (u32 index = 0; index < g_current.block_count && listed < MaxListed; index++) {
+        const HbloaderMemoryBlock* block = &g_current.blocks[index];
+        bool known = false;
+        for (u32 old = 0; old < g_baseline.block_count && !known; old++) {
+            known = sameBlock(block, &g_baseline.blocks[old]);
+        }
+        if (known) {
+            continue;
+        }
+        const int added = snprintf(text + length, capacity - length,
+            "  0x%010llx size 0x%llx type 0x%x attributes 0x%x permission 0x%x ipc %u device %u\n",
+            (unsigned long long)block->address, (unsigned long long)block->size,
+            block->type, block->attributes, block->permission, block->ipc_references, block->device_references);
+        if (added <= 0 || added >= (int)(capacity - length)) {
+            break;
+        }
+        length += added;
+        listed++;
+    }
+    return length;
+}
+
+static void writeCleanupStatus(FsFileSystem* sd, const char* program, const HbloaderLeakReport* leaks) {
+    char text[4096];
+    int length = snprintf(text, sizeof(text),
+        "program: %s\n"
+        "result: %s\n"
+        "threads still in use: %lld%s\n"
+        "memory still in use: %lld bytes%s\n"
+        "changed memory map blocks: %u%s\n",
+        program, hbloaderLeakFound(leaks) ? "left resources behind" : "clean",
+        (long long)leaks->threads, leaks->threads_compared ? "" : " (not available)",
+        (long long)leaks->memory, leaks->memory_compared ? "" : " (not available)",
+        leaks->changed_blocks, leaks->map_compared ? "" : " (map not compared)");
+    if (length > 0 && length < (int)(sizeof(text)) && leaks->has_changed_block) {
+        const HbloaderMemoryBlock* block = &leaks->first_changed_block;
+        length += snprintf(text + length, sizeof(text) - length,
+            "first changed block: address 0x%llx, size 0x%llx, type 0x%x, attributes 0x%x, "
+            "permission 0x%x, ipc references %u, device references %u\n",
+            (unsigned long long)block->address, (unsigned long long)block->size,
+            block->type, block->attributes, block->permission, block->ipc_references, block->device_references);
+        if (length > 0 && length < (int)(sizeof(text))) {
+            length += snprintf(text + length, sizeof(text) - length, "changed blocks:\n");
+            length = appendChangedBlocks(text, sizeof(text), length);
+        }
+    }
+    if (length > 0 && length < (int)(sizeof(text)) && g_exit_reason[0] != '\0') {
+        length += snprintf(text + length, sizeof(text) - length, "%s\n", g_exit_reason);
+    }
+    if (length > 0 && length < (int)(sizeof(text)) && g_last_parked_threads != 0) {
+        length += snprintf(text + length, sizeof(text) - length,
+            "threads the program left running (paused by the loader): %u, %u in this process; "
+            "free threads %llu, %llu before the first program\n",
+            g_last_parked_threads, g_parked_threads,
+            (unsigned long long)(g_current.free_threads),
+            (unsigned long long)(g_baseline.free_threads));
+    }
+    if (length > 0 && length < (int)(sizeof(text)) && g_closed_thread_handles != 0) {
+        length += snprintf(text + length, sizeof(text) - length,
+            "ended threads the program did not close (released by the loader): %u\n",
+            g_closed_thread_handles);
+    }
+    if (length <= 0 || length >= (int)(sizeof(text))) {
+        return;
+    }
+
+    fsFsDeleteFile(sd, CleanupStatusPath);
+    if (R_FAILED(fsFsCreateFile(sd, CleanupStatusPath, length, 0))) {
+        return;
+    }
+    FsFile file = {0};
+    if (R_SUCCEEDED(fsFsOpenFile(sd, CleanupStatusPath, FsOpenMode_Write, &file))) {
+        fsFileWrite(&file, 0, text, length, FsWriteOption_Flush);
+        fsFileClose(&file);
+    }
+}
+
+// Compares the process after an overlay returned and was unloaded with the
+// baseline, and reports what is left: threads, memory, and mappings such as
+// stack mirrors and the heap pages they lock.
+static void checkAfterReturn(CleanPlatform* platform) {
+    takeSnapshot(&g_current);
+    HbloaderLeakReport leaks;
+    hbloaderCompareSnapshots(&g_baseline, &g_current, &leaks);
+    writeCleanupStatus(&platform->sd, platform->loaded_path, &leaks);
+}
+
+// Unmaps the JIT code that the returned overlay left executable. Its source pages
+// are in the heap that the next overlay uses.
+static Result releaseJitCode(void) {
+    const u64 pid_placeholder = 0;
+    u64 released = 0;
+    Result rc = serviceDispatchInOut(ldrRoGetServiceSession(),
+                                     KaihenRoCommand_ReleaseJitCode,
+                                     pid_placeholder, released, .in_send_pid = true);
+    return rc;
+}
+
+// Unloads every NRO that the returned overlay (and the shared libraries that it
+// or the loader pulled in for it) left mapped, via kaiHEN's RO command. This
+// is the graceful-exit path: the overlay returns, and RO tears down its whole
+// NRO set instead of leaving ovlmenu.ovl mapped.
+static Result releaseNros(void) {
+    const u64 pid_placeholder = 0;
+    u64 released = 0;
+    Result rc = serviceDispatchInOut(ldrRoGetServiceSession(),
+                                      KaihenRoCommand_ReleaseNros,
+                                      pid_placeholder, released, .in_send_pid = true);
+    ovlLog("release nros: rc=%08X count=%llu", (unsigned)rc, (unsigned long long)released);
+    return rc;
+}
+
+// Minimal handler for the service that HEN uses to ask this plugin to exit.
+// The loader does not serve any client commands of its own.
+static Result pluginServiceHandler(u32 command_id, const void* input, size_t input_size,
+                                   void* output, size_t* output_size, void* context) {
+    return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+}
+
+// True when HEN has asked the plugin to close gracefully.
+static bool exitRequested(void) {
+    if (g_exitEvent == INVALID_HANDLE) {
+        return false;
+    }
+    s32 index = -1;
+    return R_SUCCEEDED(svcWaitSynchronization(&index, &g_exitEvent, 1, 0));
+}
+
+//-----------------------------------------------------------------------------
+// Threads that a returned overlay left behind
+//-----------------------------------------------------------------------------
+
+// libnx and libounce-nx keep these 0x20 bytes at the end of each thread's
+// 0x200-byte TLS slot (source/internal.h). threadExit leaves them in place,
+// and the kernel clears a slot only when a new thread takes it.
+typedef struct ThreadVars {
+    u32 magic;
+    Handle handle;
+    u64 thread;
+    u64 reent;
+    u64 tls_tp;
+} ThreadVars;
+_Static_assert(sizeof(ThreadVars) == 0x20, "ThreadVars must be 0x20 bytes");
+#define ThreadVarsMagic 0x21545624u // "!TV$"
+#define ThreadLocalSlotSize ((u64)0x200)
+
+// The start of a libnx-style Thread (include/switch/kernel/thread.h), which
+// ThreadVars points to: enough to undo threadCreate's stack mirror.
+typedef struct ThreadStart {
+    Handle handle;
+    bool owns_stack_mem;
+    u64 stack_mem;
+    u64 stack_mirror;
+} ThreadStart;
+_Static_assert(__builtin_offsetof(ThreadStart, stack_mem) == 8, "ThreadStart layout");
+_Static_assert(__builtin_offsetof(ThreadStart, stack_mirror) == 16, "ThreadStart layout");
+
+typedef struct NroThreads {
+    u32 running;    ///< Still running and not parked: the image must stay mapped.
+    u32 parked;     ///< Was still running; the loader paused it for good.
+    u32 closed;     ///< Ended with its handle left open; the loader released it.
+    u32 unreleased; ///< Ended, but its stack mirror could not be undone.
+} NroThreads;
+
+// True when every byte of the range is mapped readable. The range may span
+// several blocks of the memory map: neighbouring pages in different states
+// are separate blocks.
+static bool isReadable(u64 address, u64 size) {
+    const u64 end = address + size;
+    while (address < end) {
+        MemoryInfo info = {0};
+        u32 page_info = 0;
+        if (R_FAILED(svcQueryMemory(&info, &page_info, address)) || info.type == MemType_Unmapped ||
+            !(info.perm & Perm_R) || info.addr + info.size <= address) {
+            return false;
+        }
+        address = info.addr + info.size;
+    }
+    return true;
+}
+
+// Unmaps a thread's stack mirror, as threadClose does. The mirror otherwise
+// keeps the stack's heap pages locked. The Thread is checked against the
+// handle first, and the mirror's size comes from the memory map;
+// svcUnmapMemory itself refuses a source that is not the mirror's.
+static bool unmapStackMirror(const ThreadVars* vars) {
+    ThreadStart thread = {0};
+    if (vars->thread == 0 || (vars->thread & 7) != 0 || !isReadable(vars->thread, sizeof(thread))) {
+        return false;
+    }
+    memcpy(&thread, (const void*)vars->thread, sizeof(thread));
+    if (thread.handle != vars->handle) {
+        return false;
+    }
+    if (thread.stack_mirror == 0) {
+        return true;
+    }
+    MemoryInfo mirror = {0};
+    u32 page_info = 0;
+    if (R_FAILED(svcQueryMemory(&mirror, &page_info, thread.stack_mirror)) ||
+        mirror.type != MemType_MappedMemory || mirror.addr != thread.stack_mirror) {
+        return false;
+    }
+    return R_SUCCEEDED(svcUnmapMemory((void*)(thread.stack_mirror),
+                                      (void*)(thread.stack_mem), mirror.size));
+}
+
+// Does what threadClose would have done for an ended thread: unmaps its stack
+// mirror and closes its handle. False when the mirror could not be undone.
+static bool releaseEndedThread(const ThreadVars* vars) {
+    if (!unmapStackMirror(vars)) {
+        return false;
+    }
+    svcCloseHandle(vars->handle);
+    return true;
+}
+
+// Pauses a thread that the overlay left running. Reading its context confirms
+// that the pause took effect. The thread stays paused: either it is parked,
+// or the loader ends the process.
+static bool pauseLeftThread(Handle handle) {
+    ThreadContext context = {0};
+    return R_SUCCEEDED(svcSetThreadActivity(handle, ThreadActivity_Paused)) &&
+        R_SUCCEEDED(svcGetThreadContext3(&context, handle));
+}
+
+// Parks a thread that the overlay left running, instead of ending the process
+// over it. Switch 1's loader loads the next overlay over such a thread; SDL's
+// timer thread is a common one: SDL_AddTimer starts it, and SDL_Quit leaves
+// it waiting on its semaphore with no timeout. Here the thread stays paused,
+// so it can never run the unmapped image, even if its wait ends. Whatever it
+// held is in the returned program's image and heap, which nothing uses
+// again. Its stack mirror is unmapped, so that the stack's heap pages return
+// to the next program. The thread object remains until the process ends.
+// False when it could not be paused or its stack mirror undone.
+static bool parkLeftThread(u64 slot, const ThreadVars* vars) {
+    if (!pauseLeftThread(vars->handle) || !unmapStackMirror(vars)) {
+        return false;
+    }
+    // Later scans must not take this slot for a thread: the handle is closed
+    // here, and its value can name another object later.
+    ThreadVars* slot_vars = (ThreadVars*)(slot + ThreadLocalSlotSize - sizeof(ThreadVars));
+    slot_vars->magic = 0;
+    svcCloseHandle(vars->handle);
+    return true;
+}
+
+// True for the threads of the plugin service, which belong to the loader.
+static bool isLoaderThread(Handle handle) {
+    return g_pluginServiceStarted &&
+        (handle == g_pluginService.worker_thread.handle ||
+         handle == g_pluginService.control_thread.handle);
+}
+
+// Finds the threads that libnx-style runtimes created, through the ThreadVars
+// in every TLS slot except those of the loader's own threads (the overlay ran
+// on the loader's main thread). Releases those that have ended, parks those
+// that still run, and counts those it could not park. A slot keeps the values
+// of a thread whose object is already gone, so only a handle that still names
+// a thread is acted on.
+static NroThreads handleNroThreads(void) {
+    NroThreads threads = {0};
+    const u64 own_slot = (u64)(armGetTls()) & ~(ThreadLocalSlotSize - 1);
+    const Handle main_thread = envGetMainThreadHandle();
+    u64 address = 0;
+    for (;;) {
+        MemoryInfo info = {0};
+        u32 page_info = 0;
+        if (R_FAILED(svcQueryMemory(&info, &page_info, address))) {
+            break;
+        }
+        if (info.type == MemType_ThreadLocal && (info.perm & Perm_R)) {
+            for (u64 slot = info.addr; slot + ThreadLocalSlotSize <= info.addr + info.size;
+                 slot += ThreadLocalSlotSize) {
+                if (slot == own_slot) {
+                    continue;
+                }
+                ThreadVars vars;
+                memcpy(&vars, (const void*)(slot + ThreadLocalSlotSize - sizeof(vars)),
+                            sizeof(vars));
+                if (vars.magic != ThreadVarsMagic || vars.handle == INVALID_HANDLE ||
+                    vars.handle == main_thread || isLoaderThread(vars.handle)) {
+                    continue;
+                }
+                // Only a handle that still names a thread is acted on.
+                u64 thread_id = 0;
+                if (R_FAILED(svcGetThreadId(&thread_id, vars.handle))) {
+                    continue;
+                }
+                // A thread handle is signaled once the thread has ended.
+                s32 index = -1;
+                if (R_FAILED(svcWaitSynchronization(&index, &vars.handle, 1, 0))) {
+                    // Still running: park it, unless the process already
+                    // holds as many parked threads as the loader allows. If
+                    // not, pause it; the loader ends the process.
+                    if (g_parked_threads + threads.parked < MaxParkedThreads &&
+                        parkLeftThread(slot, &vars)) {
+                        threads.parked++;
+                    } else {
+                        pauseLeftThread(vars.handle);
+                        threads.running++;
+                    }
+                    continue;
+                }
+                if (releaseEndedThread(&vars)) {
+                    threads.closed++;
+                } else {
+                    threads.unreleased++;
+                }
+            }
+        }
+        const u64 next = info.addr + info.size;
+        if (next <= address) {
+            break;
+        }
+        address = next;
+    }
+    return threads;
+}
+
+static Result unloadImage(void* opaque, const HbloaderMappedImage* image) {
+    CleanPlatform* platform = (CleanPlatform*)opaque;
+
+    // A returned overlay may still own threads. One that has ended but that the
+    // overlay never closed is harmless once released: its stack mirror unmapped
+    // and its handle closed, as threadClose would. One that still runs may be
+    // executing this image, and unmapping it would leave that thread running
+    // freed code. The loader parks such a thread: it pauses it for good (see
+    // parkLeftThread). When it cannot, or the process holds too many parked
+    // threads, the process is the ownership boundary: end it while the image
+    // is still mapped, and let the kernel retire the threads.
+    //
+    // The scan does not depend on the free thread count: that count belongs
+    // to the resource limit, which a plugin may share with other processes.
+    // It is only logged.
+    g_closed_thread_handles = 0;
+    g_last_parked_threads = 0;
+    g_exit_reason[0] = '\0';
+    takeSnapshot(&g_current);
+    ovlLog("unload: free threads %llu, %llu before the first overlay",
+           (unsigned long long)(g_current.free_threads),
+           (unsigned long long)(g_baseline.free_threads));
+    const NroThreads threads = handleNroThreads();
+    ovlLog("unload: threads running=%u parked=%u closed=%u unreleased=%u",
+           threads.running, threads.parked, threads.closed, threads.unreleased);
+    g_closed_thread_handles = threads.closed;
+    g_last_parked_threads = threads.parked;
+    g_parked_threads += threads.parked;
+    if (threads.running != 0 || threads.unreleased != 0) {
+        // Why the process ends, for the cleanup record.
+        snprintf(g_exit_reason, sizeof(g_exit_reason),
+            "the loader ended the process: the program left %u threads running "
+            "that it could not park and %u ended threads it could not release",
+            threads.running, threads.unreleased);
+        ovlLog("%s", g_exit_reason);
+        takeSnapshot(&g_current);
+        HbloaderLeakReport leaks;
+        hbloaderCompareSnapshots(&g_baseline, &g_current, &leaks);
+        writeCleanupStatus(&platform->sd, platform->loaded_path, &leaks);
+        svcExitProcess();
+    }
+
+    Result rc = releaseJitCode();
+    ovlLog("release jit code: rc=%08X", (unsigned)rc);
+    if (R_FAILED(rc)) {
+        return rc;
+    }
+
+    // Prefer kaiHEN's graceful unload of the whole NRO set (ovlmenu.ovl plus
+    // anything it or the loader pulled in). Fall back to the single-NRO unload
+    // on kaiHEN versions that do not answer this command.
+    rc = releaseNros();
+    if (R_SUCCEEDED(rc)) {
+        platform->mapped_entry = 0;
+        checkAfterReturn(platform);
+        return 0;
+    }
+    ovlLog("release nros failed (%08X), falling back to ldrRoUnloadNro", (unsigned)rc);
+
+    rc = ldrRoUnloadNro(image->entry);
+    if (R_SUCCEEDED(rc)) {
+        platform->mapped_entry = 0;
+        checkAfterReturn(platform);
+    }
+    return rc;
+}
+
+static Result prepareConfig(void* opaque, HbloaderConfigInput* out) {
+    CleanPlatform* platform = (CleanPlatform*)opaque;
+    out->main_thread_handle = envGetMainThreadHandle();
+    out->process_handle = platform->process;
+    out->fs_root_handle = platform->nro_root;
+    out->ro_handle = ldrRoGetServiceSession()->session;
+    // Each overlay gets a session of its own on HEN's SM proxy: one that
+    // closes it, or makes SM close it, leaves the next overlay its own.
+    if (platform->sm != INVALID_HANDLE) {
+        svcCloseHandle(platform->sm);
+        platform->sm = INVALID_HANDLE;
+    }
+    Result sm_rc = henGetServiceManager(platform->hen, &platform->sm);
+    if (R_FAILED(sm_rc)) {
+        return sm_rc;
+    }
+    out->sm_handle = platform->sm;
+    // No debug BSD session: the overlay is the process's only BSD client.
+    out->debug_bsd_handle = INVALID_HANDLE;
+    out->debug_socket = -1;
+    out->heap_address = (u64)(platform->staging + platform->occupied);
+    out->heap_size = platform->capacity - platform->occupied;
+    out->syscall_hints[0] = GameSyscallHints[0];
+    out->syscall_hints[1] = GameSyscallHints[1];
+    out->syscall_hints[2] = GameSyscallHints[2];
+    out->hos_version = MAKEHOSVERSION(20, 0, 0);
+    out->random_seed[0] = randomGet64();
+    out->random_seed[1] = randomGet64();
+    out->user_id_storage = &g_userIdStorage;
+    // Overlays are library applets, as on Switch 1 (Tesla / Ultrahand).
+    out->is_application = 0;
+    out->notice = g_noticeText;
+    out->notice_size = sizeof(g_noticeText);
+    return 0;
+}
+
+static Result enterImage(void* context, u64 entry, const HbloaderConfigEntry* entries,
+                  u64 return_handle, u32* out_result) {
+    // The plugin runtime owns this process's SM session; overlays run with
+    // their own HEN proxy session, so the loader keeps its own open.
+    u8* const tls = (u8*)(armGetTls());
+    memcpy(g_saved_tls, tls + SavedTlsOffset, SavedTlsSize);
+    *out_result = hbloaderSwitch2Enter(entries, return_handle, entry,
+                                       g_nro_stack + sizeof(g_nro_stack));
+    memcpy(tls + SavedTlsOffset, g_saved_tls, SavedTlsSize);
+    return 0;
+}
+
+static Result runOverlays(Service* hen) {
+    CleanPlatform plat = {0};
+    plat.hen = hen;
+    Result rc = henGetProcessHandle(hen, &plat.process);
+    ovlLog("process handle: rc=%08X", (unsigned)rc);
+    if (R_FAILED(rc)) {
+        return rc;
+    }
+
+    Handle root = INVALID_HANDLE;
+    rc = henGetFilesystemRoot(hen, &root);
+    ovlLog("fs root: rc=%08X", (unsigned)rc);
+    if (R_FAILED(rc)) {
+        svcCloseHandle(plat.process);
+        plat.process = INVALID_HANDLE;
+        return rc;
+    }
+    rc = openSdFilesystem(root, &plat.sd);
+    svcCloseHandle(root);
+    ovlLog("sd open: rc=%08X", (unsigned)rc);
+    if (R_FAILED(rc)) {
+        svcCloseHandle(plat.process);
+        plat.process = INVALID_HANDLE;
+        return rc;
+    }
+
+    rc = henGetFilesystemRoot(hen, &plat.nro_root);
+    ovlLog("nro root: rc=%08X", (unsigned)rc);
+    if (R_FAILED(rc)) {
+        fsFsClose(&plat.sd);
+        svcCloseHandle(plat.process);
+        plat.process = INVALID_HANDLE;
+        return rc;
+    }
+    plat.staging = g_heap_base + LoaderHeapBytes;
+    plat.capacity = g_heap_size - LoaderHeapBytes;
+    ovlLog("staging=%p cap=0x%zx", plat.staging, plat.capacity);
+
+    // Baseline heap_size.bin contents; a later change reloads the overlay.
+    u64 hv = 0;
+    if (readU64File(&plat.sd, HeapConfigPath, &hv) && isValidHeapSize(hv)) {
+        g_seenHeapConfig = hv;
+        ovlLog("heap cfg baseline: 0x%llx", (unsigned long long)hv);
+    }
+
+    // The process as each overlay should leave it.
+    takeSnapshot(&g_baseline);
+    HbloaderCycle cycle = {0};
+    HbloaderCyclePlatform platform = {
+        &plat, mapImage, unloadImage, prepareConfig, enterImage,
+    };
+
+    for (;;) {
+        if (exitRequested()) {
+            ovlLog("graceful exit requested");
+            break;
+        }
+        const HbloaderCycleResult ran = hbloaderSwitch2Step(&cycle, &platform, MenuPath);
+        if (ran.stage != HBLOADER_CYCLE_OK) {
+            // Missing/corrupt overlay (or a mapping hiccup): stay resident
+            // and retry instead of exiting; the old reloader respawned the
+            // process for this, but a plugin just waits in place.
+            ovlLog("load fail: stage=%d rc=%08X path=%s", (int)ran.stage, ran.result, cycle.next_path[0] ? cycle.next_path : MenuPath);
+            if (consumeFlag(&plat.sd, ExitFlagPath)) {
+                ovlLog("exit flag (on load fail)");
+                break;
+            }
+            if (exitRequested()) {
+                ovlLog("graceful exit requested (on load fail)");
+                break;
+            }
+            u64 cur = 0;
+            if (readU64File(&plat.sd, HeapConfigPath, &cur) && isValidHeapSize(cur)) {
+                g_seenHeapConfig = cur;
+            }
+            consumeFlag(&plat.sd, ReloadFlagPath);
+            if (g_exitEvent != INVALID_HANDLE) {
+                s32 waitIndex = -1;
+                Result waitRc = svcWaitSynchronization(&waitIndex, &g_exitEvent, 1, RetrySleepNs);
+                if (R_SUCCEEDED(waitRc)) {
+                    ovlLog("graceful exit requested");
+                    break;
+                }
+            } else {
+                svcSleepThread(RetrySleepNs);
+            }
+            continue;
+        }
+        ovlLog("overlay returned: result=%u", ran.result);
+        if (exitRequested()) {
+            ovlLog("graceful exit requested");
+            break;
+        }
+        // The overlay returned and was unloaded; honor the control flags.
+        if (consumeFlag(&plat.sd, ExitFlagPath)) {
+            ovlLog("exit flag");
+            break;
+        }
+        bool reload = consumeFlag(&plat.sd, ReloadFlagPath);
+        u64 cur = 0;
+        if (readU64File(&plat.sd, HeapConfigPath, &cur) && isValidHeapSize(cur)) {
+            if (g_seenHeapConfig != 0 && cur != g_seenHeapConfig) {
+                ovlLog("heap change: 0x%llx -> 0x%llx", (unsigned long long)g_seenHeapConfig, (unsigned long long)cur);
+                reload = true;
+            }
+            g_seenHeapConfig = cur;
+        }
+        if (reload) {
+            ovlLog("reload");
+            // A requested reload always returns to the overlay menu,
+            // discarding any chainload the overlay asked for.
+            cycle.next_path[0] = '\0';
+            cycle.next_argv[0] = '\0';
+        }
+    }
+
+    if (cycle.has_mapping) {
+        unloadImage(&plat, &cycle.mapped);
+    }
+    if (plat.nro_root != INVALID_HANDLE) {
+        svcCloseHandle(plat.nro_root);
+    }
+    if (plat.sm != INVALID_HANDLE) {
+        svcCloseHandle(plat.sm);
+    }
+    fsFsClose(&plat.sd);
+    svcCloseHandle(plat.process);
+    plat.process = INVALID_HANDLE;
+    return 0;
+}
+
+
+// Plugin process setup (see <kaihen/plugin.h>). Mirrors kaihen-ftpd-plugin;
+// the heap is larger so overlay files can stage in it.
+u32 __nx_applet_type = AppletType_None;
+size_t __nx_heap_size = 0x1000000;
+u32 __nx_fs_num_sessions = 3;
+void __appInit(void) {}
+void __appExit(void) {}
+
+extern char* fake_heap_start;
+extern char* fake_heap_end;
 
 void __libnx_initheap(void) {
-    static char g_innerheap[0x8000];
-
-    extern char* fake_heap_start;
-    extern char* fake_heap_end;
-
-    fake_heap_start = &g_innerheap[0];
-    fake_heap_end   = &g_innerheap[sizeof g_innerheap];
+    // Newlib/malloc lives in the first LoaderHeapBytes; overlay files stage
+    // in the rest, like ounce-hbloader's LoaderHeapBytes reservation.
+    // Ask for more than the 16 MiB first: Ultrahand's 1080p display buffers alone
+    // take 16.6 MB. A size the process's memory limit refuses only fails the call,
+    // so it steps down, to the old 16 MiB at worst.
+    static const size_t kHeapSizes[] = { 0x2000000, 0x1800000, 0x1000000 };   // 32, 24, 16 MiB
+    void* base = NULL;
+    for (size_t i = 0; i < sizeof(kHeapSizes) / sizeof(kHeapSizes[0]); i++) {
+        const size_t size = kHeapSizes[i];
+        base = NULL;
+        if (R_SUCCEEDED(svcSetHeapSize(&base, size)) && base) {
+            __nx_heap_size = size;
+            break;
+        }
+        base = NULL;
+    }
+    if (!base || __nx_heap_size <= LoaderHeapBytes) {
+        return;
+    }
+    g_heap_base = (u8*)(base);
+    g_heap_size = __nx_heap_size;
+    fake_heap_start = (char*)(base);
+    fake_heap_end = fake_heap_start + LoaderHeapBytes;
 }
 
-// Fast inline heap size validator
-static inline bool isValidHeapSize(u64 size) {
-    constexpr u64 twoMB = 0x200000;
-    return size != twoMB && size % twoMB == 0;
-}
 
-void __appInit(void) {
-    Result rc;
+int main(void) {
+    if (!g_heap_base) {
+        return 1;
+    }
 
-    rc = smInitialize();
-    if (R_FAILED(rc))
-        fatalThrow(MAKERESULT(Module_HomebrewLoader, 1));
+    Handle ready = INVALID_HANDLE;
+    Handle control_session = INVALID_HANDLE;
+    Result rc = pluginRuntimeInitializeWithService(&ready, &control_session);
+    if (R_FAILED(rc)) {
+        return rc;
+    }
+
+    // Publish a service so HEN can ask this plugin to close gracefully.
+    // Without it HEN ends the process, which skips the overlay unload below.
+    if (control_session != INVALID_HANDLE) {
+        rc = pluginServiceStart(&g_pluginService, control_session, pluginServiceHandler, NULL);
+        if (R_SUCCEEDED(rc)) {
+            g_pluginServiceStarted = true;
+            rc = pluginServiceAcceptExit(&g_pluginService, &g_exitEvent);
+            if (R_FAILED(rc)) {
+                g_exitEvent = INVALID_HANDLE;
+            }
+        }
+    }
 
     rc = fsInitialize();
-    if (R_FAILED(rc))
-        fatalThrow(MAKERESULT(Module_HomebrewLoader, 2));
+    if (R_FAILED(rc)) {
+        pluginRuntimeExit();
+        return rc;
+    }
 
-    // Read persistent heap size config early
-    FsFileSystem tempSdmc;
-    rc = fsOpenSdCardFileSystem(&tempSdmc);
-    if (R_SUCCEEDED(rc)) {
-        FsFile fd;
-        rc = fsFsOpenFile(&tempSdmc, HEAP_CONFIG_PATH, FsOpenMode_Read, &fd);
+    // Boot log: truncate any previous boot's log, then append.
+    if (R_SUCCEEDED(fsOpenSdCardFileSystem(&g_logFs))) {
+        g_logFsOpen = true;
+        fsFsDeleteFile(&g_logFs, LoaderLogPath);
+    }
+    ovlLog("ovll " VERSION " start");
+
+    rc = ldrRoInitialize();
+    ovlLog("ldrRo init: rc=%08X", (unsigned)rc);
+    if (R_FAILED(rc)) {
+        if (g_logFsOpen) {
+            fsFsClose(&g_logFs);
+            g_logFsOpen = false;
+        }
+        fsExit();
+        pluginRuntimeExit();
+        return rc;
+    }
+
+    // Do not hold up the bootstrap: RO connects to HEN after the plugins
+    // report ready, so the HEN session below is polled for after this.
+    svcSignalEvent(ready);
+    ovlLog("ready signaled");
+
+    // RO serves HEN's control session only after the bootstrap hands it over
+    // (after every plugin is ready), so wait for the homebrew session here.
+    Service hen = {0};
+    HenStatus status = {0};
+    u32 henAttempts = 0;
+    Result firstHenRc = 0;
+    for (;;) {
+        rc = getHomebrewSession(&hen);
         if (R_SUCCEEDED(rc)) {
-            u64 bytes_read, savedHeapSize;
-            rc = fsFileRead(&fd, 0, &savedHeapSize, sizeof(savedHeapSize), 
-                           FsReadOption_None, &bytes_read);
-            fsFileClose(&fd);
-            
-            if (R_SUCCEEDED(rc) && bytes_read == sizeof(savedHeapSize) && 
-                isValidHeapSize(savedHeapSize)) {
-                g_appletHeapSize = savedHeapSize;
+            rc = henGetStatus(&hen, &status);
+            if (R_SUCCEEDED(rc)) {
+                break;
             }
+            serviceClose(&hen);
         }
-        fsFsClose(&tempSdmc);
+        if (henAttempts == 0)
+            firstHenRc = rc;
+        henAttempts++;
+        svcSleepThread(HenPollSleepNs);
     }
+    ovlLog("hen session: attempts=%u firstRc=%08X proto=%u", henAttempts, (unsigned)firstHenRc, (unsigned)status.protocol_version);
 
-    rc = setsysInitialize();
-    if (R_SUCCEEDED(rc)) {
-        SetSysFirmwareVersion fw;
-        rc = setsysGetFirmwareVersion(&fw);
-        if (R_SUCCEEDED(rc)) {
-            hosversionSet(MAKEHOSVERSION(fw.major, fw.minor, fw.micro));
-            s_hosVersion = hosversionGet();
-        }
-        
-        // Default values if no valid config found
-        if (g_appletHeapSize == 0) {
-            if (hosversionAtLeast(23, 0, 0)) {
-                g_appletHeapSize = 0x600000;  // 6MB for HOS 23.0.0+
-            } else if (hosversionAtLeast(21, 0, 0)) {
-                g_appletHeapSize = 0x400000;  // 4MB for HOS 21.0.0+
-            } else if (hosversionAtLeast(20, 0, 0)) {
-                g_appletHeapSize = 0x600000;  // 6MB for HOS 20.0.0+
-            } else {
-                g_appletHeapSize = 0x600000;  // 6MB for older versions
-            }
-        }
-        
-        g_appletHeapReservationSize = 0x00;
-        setsysExit();
+    rc = runOverlays(&hen);
+    ovlLog("exit: rc=%08X", (unsigned)rc);
+    serviceClose(&hen);
+    if (g_pluginServiceStarted) {
+        pluginServiceStop(&g_pluginService);
+        g_pluginServiceStarted = false;
     }
-
-    smExit();
-}
-
-void __wrap_exit(void) {
-    // Open/init SD card if needed
-    if (!g_sdmc_initialized) {
-        Result rc = fsOpenSdCardFileSystem(&g_sdmc);
-        if (R_SUCCEEDED(rc)) {
-            g_sdmc_initialized = true;
-        }
+    ldrRoExit();
+    if (g_logFsOpen) {
+        fsFsClose(&g_logFs);
+        g_logFsOpen = false;
     }
-    
-    Result rc;
-    
-    // Reinitialize SM
-    rc = smInitialize();
-    
-    if (R_FAILED(rc)) {
-        if (g_sdmc_initialized) {
-            fsFsClose(&g_sdmc);
-            g_sdmc_initialized = false;
-        }
-        svcExitProcess();
-        __builtin_unreachable();
-    }
-    
-    // Try pmshell init
-    rc = pmshellInitialize();
-    
-    if (R_SUCCEEDED(rc)) {
-        NcmProgramLocation programLocation = {
-            .program_id = 0x420000000007E51BULL,
-            .storageID = NcmStorageId_None,
-        };
-        
-        u64 pid = 0;
-        rc = pmshellLaunchProgram(0, &programLocation, &pid);
-        
-        if (R_SUCCEEDED(rc) && pid != 0) {
-            // CRITICAL: Give PM time to actually spawn the process
-            // before we exit and clean up our handles
-            svcSleepThread(500000000ULL); // 500ms
-        }
-        
-        pmshellExit();
-    }
-    
-    smExit();
-    
-    // Clean up
-    if (g_sdmc_initialized) {
-        fsFsClose(&g_sdmc);
-        g_sdmc_initialized = false;
-    }
-    
-    svcExitProcess();
-    __builtin_unreachable();
-}
-
-static void*  g_heapAddr;
-static size_t g_heapSize;
-
-static void setupHbHeap(void) {
-    void* addr = NULL;
-    Result rc = svcSetHeapSize(&addr, g_appletHeapSize);
-    
-    if (R_FAILED(rc) || addr==NULL)
-        fatalThrow(MAKERESULT(Module_HomebrewLoader, 9));
-    
-    g_heapAddr = addr;
-    g_heapSize = g_appletHeapSize;
-}
-
-static Handle g_procHandle;
-
-static void procHandleReceiveThread(void* arg) {
-    Handle session = (Handle)(uintptr_t)arg;
-    Result rc;
-
-    void* base = armGetTls();
-    hipcMakeRequestInline(base);
-
-    s32 idx;
-    rc = svcReplyAndReceive(&idx, &session, 1, INVALID_HANDLE, UINT64_MAX);
-    if (R_FAILED(rc))
-        fatalThrow(MAKERESULT(Module_HomebrewLoader, 15));
-
-    HipcParsedRequest r = hipcParseRequest(base);
-    if (r.meta.num_copy_handles != 1)
-        fatalThrow(MAKERESULT(Module_HomebrewLoader, 17));
-
-    g_procHandle = r.data.copy_handles[0];
-    svcCloseHandle(session);
-}
-
-static void getOwnProcessHandle(void) {
-    Result rc;
-
-    Handle server_handle, client_handle;
-    rc = svcCreateSession(&server_handle, &client_handle, 0, 0);
-    if (R_FAILED(rc))
-        fatalThrow(MAKERESULT(Module_HomebrewLoader, 12));
-
-    Thread t;
-    rc = threadCreate(&t, &procHandleReceiveThread, (void*)(uintptr_t)server_handle, NULL, 0x1000, 0x20, 0);
-    if (R_FAILED(rc))
-        fatalThrow(MAKERESULT(Module_HomebrewLoader, 10));
-
-    rc = threadStart(&t);
-    if (R_FAILED(rc))
-        fatalThrow(MAKERESULT(Module_HomebrewLoader, 13));
-
-    hipcMakeRequestInline(armGetTls(),
-        .num_copy_handles = 1,
-    ).copy_handles[0] = CUR_PROCESS_HANDLE;
-
-    svcSendSyncRequest(client_handle);
-    svcCloseHandle(client_handle);
-
-    threadWaitForExit(&t);
-    threadClose(&t);
-}
-
-// Fast exit check - called from trampoline between overlays
-// Returns true if user requested complete exit
-bool checkExitRequested(void) {
-    // Early init check - fast path
-    if (!g_sdmc_initialized) {
-        Result rc = fsOpenSdCardFileSystem(&g_sdmc);
-        if (R_FAILED(rc)) return false;
-        g_sdmc_initialized = true;
-    }
-    
-    FsFile fd;
-    Result rc = fsFsOpenFile(&g_sdmc, EXIT_FLAG_PATH, FsOpenMode_Read, &fd);
-    if (R_FAILED(rc)) {
-        return false; // No flag file = don't exit
-    }
-    
-    // Flag exists - delete it and signal exit
-    fsFileClose(&fd);
-    fsFsDeleteFile(&g_sdmc, EXIT_FLAG_PATH);
-    
-    return true; // Exit requested!
-}
-
-// Reload flag check - called from trampoline between overlays
-// Returns true if a manual reload was requested (spawns nx-ovlreloader, same as heap change)
-bool checkReloadRequested(void) {
-    if (!g_sdmc_initialized) {
-        Result rc = fsOpenSdCardFileSystem(&g_sdmc);
-        if (R_FAILED(rc)) return false;
-        g_sdmc_initialized = true;
-    }
-
-    FsFile fd;
-    Result rc = fsFsOpenFile(&g_sdmc, RELOAD_FLAG_PATH, FsOpenMode_Read, &fd);
-    if (R_FAILED(rc)) {
-        return false; // No flag file = no reload
-    }
-
-    // Flag exists - delete it and signal reload
-    fsFileClose(&fd);
-    fsFsDeleteFile(&g_sdmc, RELOAD_FLAG_PATH);
-
-    return true; // Reload requested!
-}
-
-// Fast heap change check - called from trampoline between overlays
-// Returns true if loader needs to restart with new heap size
-bool checkHeapSizeChange(void) {
-    // Early init check - fast path
-    if (!g_sdmc_initialized) {
-        Result rc = fsOpenSdCardFileSystem(&g_sdmc);
-        if (R_FAILED(rc)) return false;
-        g_sdmc_initialized = true;
-    }
-    
-    FsFile fd;
-    Result rc = fsFsOpenFile(&g_sdmc, HEAP_CONFIG_PATH, FsOpenMode_Read, &fd);
-    if (R_FAILED(rc)) {
-        return false; // No config = no change
-    }
-    
-    u64 bytes_read, configHeapSize;
-    rc = fsFileRead(&fd, 0, &configHeapSize, sizeof(configHeapSize), 
-                    FsReadOption_None, &bytes_read);
-    fsFileClose(&fd);
-    
-    // Fast validation and comparison
-    if (R_SUCCEEDED(rc) && bytes_read == sizeof(configHeapSize) && 
-        isValidHeapSize(configHeapSize) && configHeapSize != g_appletHeapSize) {
-        return true; // Heap size changed!
-    }
-    
-    return false;
-}
-
-void loadNro(void) {
-    // Atomically check-and-set loading flag to prevent concurrent loads
-    if (__atomic_test_and_set(&g_loading, __ATOMIC_SEQ_CST)) {
-        // Another loadNro() is already running, exit gracefully
-        svcExitProcess();
-        __builtin_unreachable();
-    }
-
-    NroHeader* header = NULL;
-    size_t rw_size;
-    Result rc;
-
-    __builtin_memcpy((u8*)armGetTls() + 0x100, g_savedTls, 0x100);
-
-    if (g_nroSize > 0) {
-        // Unmap previous NRO
-        header = &g_nroHeader;
-        rw_size = (header->segments[2].size + header->bss_size + 0xFFF) & ~0xFFF;
-
-        // .text
-        rc = svcUnmapProcessCodeMemory(
-            g_procHandle, g_nroAddr + header->segments[0].file_off, ((u64) g_heapAddr) + header->segments[0].file_off, header->segments[0].size);
-        if (R_FAILED(rc))
-            fatalThrow(MAKERESULT(Module_HomebrewLoader, 24));
-
-        // .rodata
-        rc = svcUnmapProcessCodeMemory(
-            g_procHandle, g_nroAddr + header->segments[1].file_off, ((u64) g_heapAddr) + header->segments[1].file_off, header->segments[1].size);
-        if (R_FAILED(rc))
-            fatalThrow(MAKERESULT(Module_HomebrewLoader, 25));
-
-        // .data + .bss
-        rc = svcUnmapProcessCodeMemory(
-            g_procHandle, g_nroAddr + header->segments[2].file_off, ((u64) g_heapAddr) + header->segments[2].file_off, rw_size);
-        if (R_FAILED(rc))
-            fatalThrow(MAKERESULT(Module_HomebrewLoader, 26));
-
-        g_nroAddr = g_nroSize = 0;
-    }
-
-    if (!g_nextNroPath[0])
-        __builtin_memcpy(g_nextNroPath, DEFAULT_NRO, sizeof(DEFAULT_NRO));
-
-    if (!g_nextArgv[0])
-        __builtin_memcpy(g_nextArgv,    DEFAULT_NRO, sizeof(DEFAULT_NRO));
-
-    __builtin_memcpy(g_argv, g_nextArgv, sizeof g_argv);
-
-    uint8_t *nrobuf = (uint8_t*) g_heapAddr;
-
-    header = (NroHeader*) (nrobuf + sizeof(NroStart));
-    
-    // Cache filesystem handle instead of reopening every time
-    if (!g_sdmc_initialized) {
-        rc = fsOpenSdCardFileSystem(&g_sdmc);
-        if (R_FAILED(rc))
-            fatalThrow(MAKERESULT(Module_HomebrewLoader, 404));
-        g_sdmc_initialized = true;
-    }
-
-    FsFile fd;
-    rc = fsFsOpenFile(&g_sdmc, g_nextNroPath + 5, FsOpenMode_Read, &fd);
-    if (R_FAILED(rc)) {
-        // Clear flag before exiting on error
-        __atomic_clear(&g_loading, __ATOMIC_SEQ_CST);
-        exit(1);
-    }
-
-    // Reset NRO path to load hbmenu by default next time.
-    g_nextNroPath[0] = '\0';
-
-    // Read file in one go
-    u64 bytes_read;
-    rc = fsFileRead(&fd, 0, nrobuf, g_heapSize, FsReadOption_None, &bytes_read);
-    fsFileClose(&fd);
-    
-    if (R_FAILED(rc) || bytes_read == 0)
-        fatalThrow(MAKERESULT(Module_HomebrewLoader, 4));
-
-    if (header->magic != NROHEADER_MAGIC)
-        fatalThrow(MAKERESULT(Module_HomebrewLoader, 5));
-
-
-    // Copy header to elsewhere because we're going to unmap it next.
-    g_nroHeader = *header;
-    header = &g_nroHeader;
-
-    const size_t total_size = ((header->size + header->bss_size + 0xFFF) & ~0xFFF);
-
-    rw_size = ((header->segments[2].size + header->bss_size + 0xFFF) & ~0xFFF);
-
-    // Validate segments
-    for (int i = 0; i < 3; i++) {
-        const u32 offset = header->segments[i].file_off;
-        const u32 size = header->segments[i].size;
-        
-        // Check 1: offset must be within file
-        if (offset >= header->size) {
-            fatalThrow(MAKERESULT(Module_HomebrewLoader, 6));
-        }
-        
-        // Check 2: size must not exceed remaining space (overflow-safe)
-        if (size > header->size - offset) {
-            fatalThrow(MAKERESULT(Module_HomebrewLoader, 6));
-        }
-    }
-
-    // Rotating window strategy: increment address within a fixed 512MB window
-    // This gives us fresh addresses (fast) while preventing unbounded growth (no crash)
-    u64 map_addr = s_nextMapAddr;
-    
-    rc = svcMapProcessCodeMemory(g_procHandle, map_addr, (u64)nrobuf, total_size);
-    if (R_SUCCEEDED(rc)) {
-        // Success! Advance to next address, wrapping within the window
-        s_nextMapAddr = (map_addr + total_size + 0x4000000) & ~0x1FFFFFull;    // Align to 2MB
-        
-        // Wrap around if we exceed the window
-        if (s_nextMapAddr >= ADDR_LIMIT) {
-            s_nextMapAddr = 0x1000000000ull;  // Wrap
-        }
-    } else {
-        // Mapping failed (window wrapped and old addresses not reclaimed yet)
-        // Fall back to random search
-        do {
-            map_addr = randomGet64() & 0xFFFFFF000ull;
-            rc = svcMapProcessCodeMemory(g_procHandle, map_addr, (u64)nrobuf, total_size);
-        } while (R_FAILED(rc) && (rc == 0xDC01 || rc == 0xD401));
-        
-        if (R_FAILED(rc))
-            fatalThrow(MAKERESULT(Module_HomebrewLoader, 18));
-        
-        // Don't update s_nextMapAddr - keep trying the window on next load
-    }
-
-    // .text
-    rc = svcSetProcessMemoryPermission(
-        g_procHandle, map_addr + header->segments[0].file_off, header->segments[0].size, Perm_R | Perm_X);
-    if (R_FAILED(rc))
-        fatalThrow(MAKERESULT(Module_HomebrewLoader, 19));
-
-    // .rodata
-    rc = svcSetProcessMemoryPermission(
-        g_procHandle, map_addr + header->segments[1].file_off, header->segments[1].size, Perm_R);
-    if (R_FAILED(rc))
-        fatalThrow(MAKERESULT(Module_HomebrewLoader, 20));
-
-    // .data + .bss
-    rc = svcSetProcessMemoryPermission(
-        g_procHandle, map_addr + header->segments[2].file_off, rw_size, Perm_Rw);
-    if (R_FAILED(rc))
-        fatalThrow(MAKERESULT(Module_HomebrewLoader, 21));
-
-    const u64 nro_size = header->segments[2].file_off + rw_size;
-    const u64 nro_heap_start = ((u64) g_heapAddr) + nro_size;
-
-    // Fill entry values
-    entries[0].Value[0] = envGetMainThreadHandle();
-    entries[1].Value[0] = g_procHandle;
-    entries[3].Value[0] = nro_heap_start;
-    entries[3].Value[1] = g_heapSize + (u64) g_heapAddr - (u64) nro_heap_start;
-    entries[4].Value[1] = (u64) &g_argv[0];
-    entries[5].Value[0] = (u64) &g_nextNroPath[0];
-    entries[5].Value[1] = (u64) &g_nextArgv[0];
-    entries[6].Value[0] = g_lastRet;
-    entries[8].Value[0] = randomGet64();
-    entries[8].Value[1] = randomGet64();
-    entries[10].Value[0] = s_hosVersion; // Use cached version
-
-    g_nroAddr = map_addr;
-    g_nroSize = nro_size;
-
-    __builtin_memset(__stack_top - STACK_SIZE, 0, STACK_SIZE);
-
-    // Clear the flag right before jumping to new overlay
-    __atomic_clear(&g_loading, __ATOMIC_SEQ_CST);
-
-    extern NX_NORETURN void nroEntrypointTrampoline(u64 entries_ptr, u64 handle, u64 entrypoint);
-    nroEntrypointTrampoline((u64) entries, -1, map_addr);
-}
-
-int main(int argc, char **argv) {
-    if (hosversionBefore(9,0,0))
-        exit(1);
-
-    __builtin_memcpy(g_savedTls, (u8*)armGetTls() + 0x100, 0x100);
-
-    setupHbHeap();
-    getOwnProcessHandle();
-    loadNro();
-
-    fatalThrow(MAKERESULT(Module_HomebrewLoader, 8));
-    return 0;
+    fsExit();
+    pluginRuntimeExit();
+    return R_FAILED(rc) ? 1 : 0;
 }

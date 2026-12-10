@@ -27,6 +27,7 @@ typedef struct HbloaderCycle {
     uint32_t last_result;
     HbloaderMappedImage mapped;
     uint8_t has_mapping;
+    uint8_t ran_other;   /* the last image run was not the menu */
 } HbloaderCycle;
 
 typedef enum HbloaderCycleStage {

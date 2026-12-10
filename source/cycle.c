@@ -7,6 +7,15 @@
 
 #include <stddef.h>
 
+/* The same file name as the menu's (the path's last component). */
+static int is_menu_path(const char *path, const char *menu) {
+    const char *a = path, *b = menu;
+    for (const char *p = path; *p; ++p) if (*p == '/') a = p + 1;
+    for (const char *p = menu; *p; ++p) if (*p == '/') b = p + 1;
+    while (*a && *a == *b) { ++a; ++b; }
+    return *a == *b;
+}
+
 static int copy_string(char *destination, size_t capacity, const char *source) {
     if (!destination || !capacity || !source)
         return -1;
@@ -52,9 +61,17 @@ HbloaderCycleResult hbloaderSwitch2Step(HbloaderCycle *cycle,
         cycle->has_mapping = 0;
     }
 
+    /* No next overlay asked for: the menu. After another overlay, with the arguments that
+     * overlay was launched with, as nx-ovlloader on Switch 1 (it clears only the path
+     * before entry): an overlay that ends on its own (B on its first page) reopens the menu
+     * with the --skipCombo its launch carried, shown where it was left. After the menu
+     * itself (it ends at every close here), a plain hidden start. */
     if (!cycle->next_path[0] &&
-        hbloaderSwitch2Select(cycle, default_menu_path, default_menu_path))
+        hbloaderSwitch2Select(cycle, default_menu_path,
+                              (cycle->ran_other && cycle->next_argv[0]) ? cycle->next_argv
+                                                                        : default_menu_path))
         return (HbloaderCycleResult){HBLOADER_CYCLE_INVALID, 0};
+    cycle->ran_other = !is_menu_path(cycle->next_path, default_menu_path);
 
     for (size_t i = 0; i < sizeof cycle->argv; ++i)
         cycle->argv[i] = cycle->next_argv[i];
