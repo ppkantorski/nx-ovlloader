@@ -1,10 +1,13 @@
 #---------------------------------------------------------------------------------
 # ovll: nx-ovlloader as a kaiHEN plugin (NSO) for Switch 2, built with libounce.
 #
-#   make            builds ovll.nso
+#   make            builds ovll.nso and Ultrahand Reload (reload/), and lays them out
+#                   in out/ as they go on the SD card
 #   make clean
 #
-# Install: copy ovll.nso to /kaihen/plugins/ on the SD card.
+# Install: copy the contents of out/ to the SD card:
+#   out/kaihen/plugins/ovll.nso                          the loader (a kaiHEN plugin)
+#   out/switch/Ultrahand-Reload/Ultrahand-Reload.nro     (re)starts it from the homebrew menu
 #
 # Packaging/startup mirrors kaihen-ftpd-plugin: a plain NSO via elf2nso with
 # no custom NPDM (ns2jb cannot use one for plugins), pluginRuntimeInitialize,
@@ -42,8 +45,17 @@ OFILES   := $(patsubst $(SOURCES)/%.c,$(BUILD)/%.o,$(CFILES)) \
 
 export LD := $(CC)
 
-.PHONY: all clean
-all: $(TARGET).nso
+.PHONY: all clean reload dist
+all: $(TARGET).nso reload dist
+
+reload:
+	@$(MAKE) --no-print-directory -C reload
+
+dist: $(TARGET).nso reload
+	@mkdir -p out/kaihen/plugins out/switch/Ultrahand-Reload
+	@cp $(TARGET).nso out/kaihen/plugins/$(TARGET).nso
+	@cp reload/Ultrahand-Reload.nro out/switch/Ultrahand-Reload/Ultrahand-Reload.nro
+	@echo built ... out/
 
 $(BUILD):
 	@mkdir -p $@
@@ -69,6 +81,7 @@ $(TARGET).nso: $(BUILD)/$(TARGET).elf
 	@echo built ... $(notdir $@)
 
 clean:
-	@rm -rf $(BUILD) $(TARGET).nso
+	@rm -rf $(BUILD) $(TARGET).nso out
+	@$(MAKE) --no-print-directory -C reload clean
 
 -include $(OFILES:.o=.d)

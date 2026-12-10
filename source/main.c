@@ -9,9 +9,11 @@
 //
 // NROs are mapped the same way ounce-hbloader maps them: the file is staged
 // in heap and mapped with ldrRoLoadNro, entered with hbloaderSwitch2Enter,
-// and released with KaihenRoCommand_ReleaseJitCode + ldrRoUnloadNro, with
-// leftover-thread parking between loads. Per-NRO process, FS and SM handles
-// come from a HEN homebrew session opened through RO, exactly like hbloader.
+// and released with KaihenRoCommand_ReleaseJitCode + ldrRoUnloadNro. An overlay
+// that leaves threads running makes the loader restart itself through kaiHEN.
+// Per-NRO process, FS and SM handles come from a HEN homebrew session opened
+// through RO, exactly like hbloader. heap_size.bin sizes the loader's heap,
+// resized in place between overlays.
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -36,15 +38,19 @@ static const char ReloadFlagPath[] = "/config/nx-ovlloader/reload_flag.bin";
 // Loader-owned newlib heap; the rest of __nx_heap_size stages overlay files.
 #define LoaderHeapBytes ((size_t)0x200000)
 #define PageSize ((size_t)0x1000)
-// The syscalls that the game's policy allows (the ACI0 kernel capabilities of
-// the game package's main.npdm): 0x01-0x29, 0x2c, 0x2d, 0x32-0x36 and 0x80.
-// Bit n of word n / 64. libnx code chooses its paths from these hints, for
-// example jitCreate; a hinted syscall that the policy forbids ends the process.
-static const u64 GameSyscallHints[3] = {
-    UINT64_C(0x007c33fffffffffe),
+// The syscalls this process may make: kaiHEN starts every plugin under the migration
+// module's signed policy (0x040000000000003a), whose ACI0 kernel capabilities (in
+// /kaihen/plugin-packages/ovll.nsp, main.npdm) allow 0x01-0x29, 0x34-0x35, 0x40-0x45
+// and 0x51-0x52. Bit n of word n / 64. libnx code chooses its paths from these hints
+// (jitCreate, envIsSyscallHinted), and a syscall the policy forbids ends the process,
+// so overlays are told exactly these.
+static const u64 PolicySyscallHints[3] = {
+    UINT64_C(0x003003fffffffffe),   // 0x01-0x29, 0x34, 0x35
+    UINT64_C(0x000000000006003f),   // 0x40-0x45, 0x51, 0x52
     0,
-    UINT64_C(0x1),
 };
+// The loader's own plugin name (/kaihen/plugins/ovll.nso), for kaiHEN's plugin actions.
+#define LoaderPluginName "ovll"
 #define RetrySleepNs 1000000000ULL
 #define HenPollSleepNs 100000000ULL
 
@@ -110,7 +116,7 @@ static u8 g_saved_tls[SavedTlsSize];
 static u8* g_heap_base = NULL;
 static size_t g_heap_size = 0;
 static u128 g_userIdStorage = 0;
-// Last heap_size.bin contents seen; a change reloads the overlay.
+// Last heap_size.bin contents seen; a change resizes the heap and reloads the menu.
 static u64 g_seenHeapConfig = 0;
 // HEN graceful-exit support: the plugin publishes a service so HEN can ask it
 // to close, and waits on this event before tearing down the current overlay.
@@ -206,6 +212,23 @@ static bool isValidHeapSize(u64 size) {
     return size != 0 && size != twoMB && size % twoMB == 0;
 }
 
+// heap_size.bin on Switch 2 is the loader's whole heap (Ultrahand's slider:
+// 26-44 MiB), not Switch 1's overlay heap. The loader keeps 2 MiB, the overlay
+// file ~2 MiB and Ultrahand's 1080p display buffers ~16.6 MiB of it, so below
+// 26 MiB Ultrahand has under 4 MiB left. It comes out of the System pool, as on
+// Switch 1, so the top is kept to 44 MiB. Returns 0 for a value to ignore
+// (a Switch 1 size such as 4-10 MiB, or one that is not a heap size).
+#define HeapStepBytes    ((size_t)0x200000)
+#define HeapMinBytes     ((size_t)0x1A00000)   // 26 MiB
+#define HeapDefaultBytes ((size_t)0x2000000)   // 32 MiB
+#define HeapMaxBytes     ((size_t)0x2C00000)   // 44 MiB
+static size_t configuredHeapSize(u64 value) {
+    if (!isValidHeapSize(value) || value < HeapMinBytes) {
+        return 0;
+    }
+    return value > HeapMaxBytes ? HeapMaxBytes : (size_t)value;
+}
+
 // Consumes a transient flag file. Returns true when the flag was present.
 static bool consumeFlag(FsFileSystem* sd, const char* path) {
     FsFile file = {0};
@@ -273,14 +296,8 @@ static HbloaderSnapshot g_baseline;
 static HbloaderSnapshot g_current;
 // Ended threads whose handles the last overlay left open and the loader closed.
 static u32 g_closed_thread_handles = 0;
-// Waiting threads that overlays left behind and the loader parked, in all and for
-// the last overlay. Each keeps its thread object until the process ends, so past
-// MaxParkedThreads the loader ends the process instead.
-static u32 g_parked_threads = 0;
-static u32 g_last_parked_threads = 0;
-#define MaxParkedThreads 32u
-// Why the loader ended the process over the last overlay's threads, for the
-// cleanup record. Empty when it did not.
+// Why the loader restarted over the last overlay's threads, for the cleanup
+// record. Empty when it did not.
 static char g_exit_reason[256];
 
 static u32 queryMemory(void* context, u64 address, HbloaderMemoryBlock* out) {
@@ -370,14 +387,6 @@ static void writeCleanupStatus(FsFileSystem* sd, const char* program, const Hblo
     if (length > 0 && length < (int)(sizeof(text)) && g_exit_reason[0] != '\0') {
         length += snprintf(text + length, sizeof(text) - length, "%s\n", g_exit_reason);
     }
-    if (length > 0 && length < (int)(sizeof(text)) && g_last_parked_threads != 0) {
-        length += snprintf(text + length, sizeof(text) - length,
-            "threads the program left running (paused by the loader): %u, %u in this process; "
-            "free threads %llu, %llu before the first program\n",
-            g_last_parked_threads, g_parked_threads,
-            (unsigned long long)(g_current.free_threads),
-            (unsigned long long)(g_baseline.free_threads));
-    }
     if (length > 0 && length < (int)(sizeof(text)) && g_closed_thread_handles != 0) {
         length += snprintf(text + length, sizeof(text) - length,
             "ended threads the program did not close (released by the loader): %u\n",
@@ -407,7 +416,7 @@ static void checkAfterReturn(CleanPlatform* platform) {
     hbloaderCompareSnapshots(&g_baseline, &g_current, &leaks);
     // Written only for an overlay that left something behind, so a clean switch costs
     // no SD writes; the file keeps the last such overlay's record.
-    if (hbloaderLeakFound(&leaks) || g_last_parked_threads != 0 || g_closed_thread_handles != 0) {
+    if (hbloaderLeakFound(&leaks) || g_closed_thread_handles != 0) {
         writeCleanupStatus(&platform->sd, platform->loaded_path, &leaks);
     }
 }
@@ -483,8 +492,7 @@ _Static_assert(__builtin_offsetof(ThreadStart, stack_mem) == 8, "ThreadStart lay
 _Static_assert(__builtin_offsetof(ThreadStart, stack_mirror) == 16, "ThreadStart layout");
 
 typedef struct NroThreads {
-    u32 running;    ///< Still running and not parked: the image must stay mapped.
-    u32 parked;     ///< Was still running; the loader paused it for good.
+    u32 running;    ///< Still running: the image must stay mapped.
     u32 closed;     ///< Ended with its handle left open; the loader released it.
     u32 unreleased; ///< Ended, but its stack mirror could not be undone.
 } NroThreads;
@@ -542,36 +550,6 @@ static bool releaseEndedThread(const ThreadVars* vars) {
     return true;
 }
 
-// Pauses a thread that the overlay left running. Reading its context confirms
-// that the pause took effect. The thread stays paused: either it is parked,
-// or the loader ends the process.
-static bool pauseLeftThread(Handle handle) {
-    ThreadContext context = {0};
-    return R_SUCCEEDED(svcSetThreadActivity(handle, ThreadActivity_Paused)) &&
-        R_SUCCEEDED(svcGetThreadContext3(&context, handle));
-}
-
-// Parks a thread that the overlay left running, instead of ending the process
-// over it. Switch 1's loader loads the next overlay over such a thread; SDL's
-// timer thread is a common one: SDL_AddTimer starts it, and SDL_Quit leaves
-// it waiting on its semaphore with no timeout. Here the thread stays paused,
-// so it can never run the unmapped image, even if its wait ends. Whatever it
-// held is in the returned program's image and heap, which nothing uses
-// again. Its stack mirror is unmapped, so that the stack's heap pages return
-// to the next program. The thread object remains until the process ends.
-// False when it could not be paused or its stack mirror undone.
-static bool parkLeftThread(u64 slot, const ThreadVars* vars) {
-    if (!pauseLeftThread(vars->handle) || !unmapStackMirror(vars)) {
-        return false;
-    }
-    // Later scans must not take this slot for a thread: the handle is closed
-    // here, and its value can name another object later.
-    ThreadVars* slot_vars = (ThreadVars*)(slot + ThreadLocalSlotSize - sizeof(ThreadVars));
-    slot_vars->magic = 0;
-    svcCloseHandle(vars->handle);
-    return true;
-}
-
 // True for the threads of the plugin service, which belong to the loader.
 static bool isLoaderThread(Handle handle) {
     return g_pluginServiceStarted &&
@@ -581,8 +559,8 @@ static bool isLoaderThread(Handle handle) {
 
 // Finds the threads that libnx-style runtimes created, through the ThreadVars
 // in every TLS slot except those of the loader's own threads (the overlay ran
-// on the loader's main thread). Releases those that have ended, parks those
-// that still run, and counts those it could not park. A slot keeps the values
+// on the loader's main thread). Releases those that have ended and counts those
+// that still run. A slot keeps the values
 // of a thread whose object is already gone, so only a handle that still names
 // a thread is acted on.
 static NroThreads handleNroThreads(void) {
@@ -617,16 +595,10 @@ static NroThreads handleNroThreads(void) {
                 // A thread handle is signaled once the thread has ended.
                 s32 index = -1;
                 if (R_FAILED(svcWaitSynchronization(&index, &vars.handle, 1, 0))) {
-                    // Still running: park it, unless the process already
-                    // holds as many parked threads as the loader allows. If
-                    // not, pause it; the loader ends the process.
-                    if (g_parked_threads + threads.parked < MaxParkedThreads &&
-                        parkLeftThread(slot, &vars)) {
-                        threads.parked++;
-                    } else {
-                        pauseLeftThread(vars.handle);
-                        threads.running++;
-                    }
+                    // Still running. It cannot be paused here: the policy does not
+                    // allow svcSetThreadActivity or svcGetThreadContext3 (see
+                    // PolicySyscallHints), so the loader restarts (unloadImage).
+                    threads.running++;
                     continue;
                 }
                 if (releaseEndedThread(&vars)) {
@@ -645,6 +617,17 @@ static NroThreads handleNroThreads(void) {
     return threads;
 }
 
+// Asks kaiHEN to start this plugin again from its file. kaiHEN accepts at once and
+// acts on a thread of its own: it ends this process (or finds it ended) and
+// starts a new one.
+static void restartLoader(Service* hen) {
+    HenPluginName name;
+    memset(&name, 0, sizeof(name));
+    strncpy(name.name, LoaderPluginName, sizeof(name.name) - 1);
+    const Result rc = henRunPluginAction(hen, &name, HenPluginAction_ForceRestart);
+    ovlLog("restart requested: rc=%08X", (unsigned)rc);
+}
+
 static Result unloadImage(void* opaque, const HbloaderMappedImage* image) {
     CleanPlatform* platform = (CleanPlatform*)opaque;
 
@@ -652,16 +635,15 @@ static Result unloadImage(void* opaque, const HbloaderMappedImage* image) {
     // overlay never closed is harmless once released: its stack mirror unmapped
     // and its handle closed, as threadClose would. One that still runs may be
     // executing this image, and unmapping it would leave that thread running
-    // freed code. The loader parks such a thread: it pauses it for good (see
-    // parkLeftThread). When it cannot, or the process holds too many parked
-    // threads, the process is the ownership boundary: end it while the image
-    // is still mapped, and let the kernel retire the threads.
+    // freed code. The policy does not let the loader pause it, so the process is
+    // the ownership boundary: the loader asks kaiHEN to start it again and ends
+    // while the image is still mapped, and the kernel retires the threads. The
+    // overlay system comes back on its own, as Switch 1's nx-ovlreloader did.
     //
     // The scan does not depend on the free thread count: that count belongs
     // to the resource limit, which a plugin may share with other processes.
     // It is only logged.
     g_closed_thread_handles = 0;
-    g_last_parked_threads = 0;
     g_exit_reason[0] = '\0';
 #ifdef OVLL_VERBOSE
     takeSnapshot(&g_current);   // (only for this line: checkAfterReturn takes its own)
@@ -670,22 +652,21 @@ static Result unloadImage(void* opaque, const HbloaderMappedImage* image) {
              (unsigned long long)(g_baseline.free_threads));
 #endif
     const NroThreads threads = handleNroThreads();
-    ovlTrace("unload: threads running=%u parked=%u closed=%u unreleased=%u",
-             threads.running, threads.parked, threads.closed, threads.unreleased);
+    ovlTrace("unload: threads running=%u closed=%u unreleased=%u",
+             threads.running, threads.closed, threads.unreleased);
     g_closed_thread_handles = threads.closed;
-    g_last_parked_threads = threads.parked;
-    g_parked_threads += threads.parked;
     if (threads.running != 0 || threads.unreleased != 0) {
-        // Why the process ends, for the cleanup record.
+        // Why the loader restarts, for the cleanup record.
         snprintf(g_exit_reason, sizeof(g_exit_reason),
-            "the loader ended the process: the program left %u threads running "
-            "that it could not park and %u ended threads it could not release",
+            "the loader restarted: the program left %u threads running "
+            "and %u ended threads it could not release",
             threads.running, threads.unreleased);
         ovlLog("%s", g_exit_reason);
         takeSnapshot(&g_current);
         HbloaderLeakReport leaks;
         hbloaderCompareSnapshots(&g_baseline, &g_current, &leaks);
         writeCleanupStatus(&platform->sd, platform->loaded_path, &leaks);
+        restartLoader(platform->hen);
         svcExitProcess();
     }
 
@@ -736,9 +717,9 @@ static Result prepareConfig(void* opaque, HbloaderConfigInput* out) {
     out->debug_socket = -1;
     out->heap_address = (u64)(platform->staging + platform->occupied);
     out->heap_size = platform->capacity - platform->occupied;
-    out->syscall_hints[0] = GameSyscallHints[0];
-    out->syscall_hints[1] = GameSyscallHints[1];
-    out->syscall_hints[2] = GameSyscallHints[2];
+    out->syscall_hints[0] = PolicySyscallHints[0];
+    out->syscall_hints[1] = PolicySyscallHints[1];
+    out->syscall_hints[2] = PolicySyscallHints[2];
     out->hos_version = MAKEHOSVERSION(20, 0, 0);
     out->random_seed[0] = randomGet64();
     out->random_seed[1] = randomGet64();
@@ -760,6 +741,38 @@ static Result enterImage(void* context, u64 entry, const HbloaderConfigEntry* en
                                        g_nro_stack + sizeof(g_nro_stack));
     memcpy(tls + SavedTlsOffset, g_saved_tls, SavedTlsSize);
     return 0;
+}
+
+// Sets the loader's heap to the configured size while no overlay is mapped:
+// the staging area past the loader's own 2 MiB is then unused, and newlib's
+// heap (the first 2 MiB) does not move, since the heap always starts at the
+// heap region. A size the memory limit refuses is stepped down by 2 MiB toward
+// the current one; a refused shrink keeps the current size. The baseline is
+// taken again, since the heap is part of the memory map it records.
+extern size_t __nx_heap_size;   // (defined with the plugin setup below)
+static void resizeHeap(CleanPlatform* plat, size_t want) {
+    if (!want || want == g_heap_size) {
+        return;
+    }
+    size_t size = want;
+    for (;;) {
+        void* base = NULL;
+        const Result rc = svcSetHeapSize(&base, size);
+        if (R_SUCCEEDED(rc) && base == g_heap_base) {
+            ovlLog("heap: 0x%zx -> 0x%zx (asked 0x%zx)", g_heap_size, size, want);
+            g_heap_size = size;
+            __nx_heap_size = size;
+            plat->capacity = size - LoaderHeapBytes;
+            plat->occupied = 0;
+            takeSnapshot(&g_baseline);
+            return;
+        }
+        ovlLog("heap: 0x%zx refused: rc=%08X", size, (unsigned)rc);
+        if (size < g_heap_size || size - HeapStepBytes <= g_heap_size) {
+            return;
+        }
+        size -= HeapStepBytes;
+    }
 }
 
 static Result runOverlays(Service* hen) {
@@ -800,11 +813,13 @@ static Result runOverlays(Service* hen) {
     plat.capacity = g_heap_size - LoaderHeapBytes;
     ovlLog("staging=%p cap=0x%zx", plat.staging, plat.capacity);
 
-    // Baseline heap_size.bin contents; a later change reloads the overlay.
+    // Baseline heap_size.bin contents; a later change resizes the heap and
+    // reloads the overlay menu.
     u64 hv = 0;
     if (readU64File(&plat.sd, HeapConfigPath, &hv) && isValidHeapSize(hv)) {
         g_seenHeapConfig = hv;
         ovlLog("heap cfg baseline: 0x%llx", (unsigned long long)hv);
+        resizeHeap(&plat, configuredHeapSize(hv));
     }
 
     // The process as each overlay should leave it.
@@ -835,6 +850,9 @@ static Result runOverlays(Service* hen) {
             }
             u64 cur = 0;
             if (readU64File(&plat.sd, HeapConfigPath, &cur) && isValidHeapSize(cur)) {
+                if (cur != g_seenHeapConfig && !cycle.has_mapping) {
+                    resizeHeap(&plat, configuredHeapSize(cur));
+                }
                 g_seenHeapConfig = cur;
             }
             consumeFlag(&plat.sd, ReloadFlagPath);
@@ -863,9 +881,18 @@ static Result runOverlays(Service* hen) {
         bool reload = consumeFlag(&plat.sd, ReloadFlagPath);
         u64 cur = 0;
         if (readU64File(&plat.sd, HeapConfigPath, &cur) && isValidHeapSize(cur)) {
-            if (g_seenHeapConfig != 0 && cur != g_seenHeapConfig) {
+            if (cur != g_seenHeapConfig) {
                 ovlLog("heap change: 0x%llx -> 0x%llx", (unsigned long long)g_seenHeapConfig, (unsigned long long)cur);
                 reload = true;
+                // Unload the overlay now (the next step would) so the heap
+                // past the loader's own is free, then resize it.
+                if (cycle.has_mapping && R_SUCCEEDED(unloadImage(&plat, &cycle.mapped))) {
+                    cycle.mapped = (HbloaderMappedImage){0};
+                    cycle.has_mapping = 0;
+                }
+                if (!cycle.has_mapping) {
+                    resizeHeap(&plat, configuredHeapSize(cur));
+                }
             }
             g_seenHeapConfig = cur;
         }
@@ -908,10 +935,11 @@ extern char* fake_heap_end;
 void __libnx_initheap(void) {
     // Newlib/malloc lives in the first LoaderHeapBytes; overlay files stage
     // in the rest, like ounce-hbloader's LoaderHeapBytes reservation.
-    // Ask for more than the 16 MiB first: Ultrahand's 1080p display buffers alone
-    // take 16.6 MB. A size the process's memory limit refuses only fails the call,
-    // so it steps down, to the old 16 MiB at worst.
-    static const size_t kHeapSizes[] = { 0x2000000, 0x1800000, 0x1000000 };   // 32, 24, 16 MiB
+    // Starts at the default 32 MiB (Ultrahand's 1080p display buffers alone take
+    // 16.6 MB). A size the process's memory limit refuses only fails the call, so
+    // it steps down, to 16 MiB at worst. heap_size.bin, read once the SD card is
+    // open, then sets the size Ultrahand chose.
+    static const size_t kHeapSizes[] = { HeapDefaultBytes, 0x1C00000, HeapMinBytes, 0x1800000, 0x1000000 };   // 32, 28, 26, 24, 16 MiB
     void* base = NULL;
     for (size_t i = 0; i < sizeof(kHeapSizes) / sizeof(kHeapSizes[0]); i++) {
         const size_t size = kHeapSizes[i];
