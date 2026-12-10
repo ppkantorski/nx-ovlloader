@@ -1,3 +1,23 @@
+/********************************************************************************
+ * File: entry.S
+ * Author: ppkantorski
+ * Description:
+ *   hbloaderSwitch2Enter (entry.h): enters one NRO with the homebrew loader ABI on its
+ *   own stack and comes back to the loader when it returns or exits through libnx,
+ *   with the loader's stack and callee-saved registers restored. __libnx_exception_entry
+ *   passes exceptions to the running NRO. Adapted from nx-hbloader/source/trampoline.s.
+ *
+ *   For the latest updates and contributions, visit the project's GitHub repository.
+ *   (GitHub Repository: https://github.com/ppkantorski/nx-ovlloader)
+ *
+ *   Note: Please be aware that this notice cannot be altered or removed. It is a part
+ *   of the project's documentation and must remain intact.
+ *
+ *  Licensed under ISC (see LICENSE.md)
+ *  Copyright (c) 2017-2018 nx-hbloader Authors
+ *  Copyright (c) 2026 ppkantorski
+ ********************************************************************************/
+
 .section .text.hbloaderSwitch2Enter, "ax", %progbits
 .align 2
 .global hbloaderSwitch2Enter

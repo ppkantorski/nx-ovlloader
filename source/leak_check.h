@@ -1,17 +1,31 @@
-/* SPDX-License-Identifier: ISC
- * What an NRO left behind in the loader's process.
+/********************************************************************************
+ * File: leak_check.h
+ * Author: ppkantorski
+ * Description:
+ *   What an NRO left behind in the loader's process.
  *
- * The loader takes a snapshot of its process before the first NRO runs and
- * another after each NRO returns and is unloaded, and compares them. A
- * snapshot holds the process's memory map (every block's address, size,
- * type, attributes, permissions and reference counts), the number of free
- * thread slots and the memory in use. After a clean return the two are the
- * same: the NRO's heap is plain heap again, and no thread, stack, TLS page,
- * mapping or code memory of the NRO remains.
+ *   The loader takes a snapshot of its process before the first NRO runs and
+ *   another after each NRO returns and is unloaded, and compares them. A
+ *   snapshot holds the process's memory map (every block's address, size,
+ *   type, attributes, permissions and reference counts), the number of free
+ *   thread slots and the memory in use. After a clean return the two are the
+ *   same: the NRO's heap is plain heap again, and no thread, stack, TLS page,
+ *   mapping or code memory of the NRO remains.
  *
- * The game's policy does not allow the resource-limit syscalls, so open
- * sessions and events are not counted here.
- */
+ *   The loader's policy (kaiHEN starts it under the migration module's) does not
+ *   allow the resource-limit syscalls, so open sessions and events are not counted
+ *   here.
+ *
+ *   For the latest updates and contributions, visit the project's GitHub repository.
+ *   (GitHub Repository: https://github.com/ppkantorski/nx-ovlloader)
+ *
+ *   Note: Please be aware that this notice cannot be altered or removed. It is a part
+ *   of the project's documentation and must remain intact.
+ *
+ *  Licensed under ISC (see LICENSE.md)
+ *  Copyright (c) 2026 ppkantorski
+ ********************************************************************************/
+
 #ifndef NX_HBLOADER_SWITCH2_LEAK_CHECK_H
 #define NX_HBLOADER_SWITCH2_LEAK_CHECK_H
 

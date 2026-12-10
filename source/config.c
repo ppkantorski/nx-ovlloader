@@ -1,7 +1,23 @@
-/* SPDX-License-Identifier: ISC
- * Adapted from nx-hbloader/source/main.c at 82b95122c5ae8dc059bf23893ba7623c72c86773.
- * Copyright 2017-2018 nx-hbloader Authors. See ../LICENSE.md.
- */
+/********************************************************************************
+ * File: config.c
+ * Author: ppkantorski
+ * Description:
+ *   Builds the homebrew loader configuration an NRO reads at entry (argv, heap,
+ *   process and service handles, where to write the next NRO to load).
+ *
+ *   Adapted from nx-hbloader/source/main.c at 82b95122c5ae8dc059bf23893ba7623c72c86773.
+ *
+ *   For the latest updates and contributions, visit the project's GitHub repository.
+ *   (GitHub Repository: https://github.com/ppkantorski/nx-ovlloader)
+ *
+ *   Note: Please be aware that this notice cannot be altered or removed. It is a part
+ *   of the project's documentation and must remain intact.
+ *
+ *  Licensed under ISC (see LICENSE.md)
+ *  Copyright (c) 2017-2018 nx-hbloader Authors
+ *  Copyright (c) 2026 ppkantorski
+ ********************************************************************************/
+
 #include "config.h"
 
 #include <stdint.h>

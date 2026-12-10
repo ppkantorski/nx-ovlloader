@@ -1,19 +1,34 @@
-// SPDX-License-Identifier: ISC
-//
-// nx-ovlloader: overlay NRO loader for Switch 2, built as a kaiHEN plugin
-// (/kaihen/plugins/ovll.nso). Chainloads sdmc:/switch/.overlays/ovlmenu.ovl.
-//
-// Packaging/startup mirrors kaihen-ftpd-plugin: a plain NSO via elf2nso with
-// no custom NPDM (ns2jb cannot use one), pluginRuntimeInitialize() plus empty
-// __appInit/__appExit, and link order -lkaihen_plugin -lounce_core.
-//
-// NROs are mapped the same way ounce-hbloader maps them: the file is staged
-// in heap and mapped with ldrRoLoadNro, entered with hbloaderSwitch2Enter,
-// and released with KaihenRoCommand_ReleaseJitCode + ldrRoUnloadNro. An overlay
-// that leaves threads running makes the loader restart itself through kaiHEN.
-// Per-NRO process, FS and SM handles come from a HEN homebrew session opened
-// through RO, exactly like hbloader. heap_size.bin sizes the loader's heap,
-// resized in place between overlays.
+/********************************************************************************
+ * File: main.c
+ * Author: ppkantorski
+ * Description:
+ *   nx-ovlloader: overlay NRO loader for Switch 2, built as a kaiHEN plugin
+ *   (/kaihen/plugins/ovll.nso). Chainloads sdmc:/switch/.overlays/ovlmenu.ovl.
+ *
+ *   Packaging/startup mirrors kaihen-ftpd-plugin: a plain NSO via elf2nso with
+ *   no custom NPDM (ns2jb cannot use one), pluginRuntimeInitialize() plus empty
+ *   __appInit/__appExit, and link order -lkaihen_plugin -lounce_core.
+ *
+ *   NROs are mapped the same way ounce-hbloader maps them: the file is staged
+ *   in heap and mapped with ldrRoLoadNro, entered with hbloaderSwitch2Enter,
+ *   and released with KaihenRoCommand_ReleaseJitCode + ldrRoUnloadNro. An overlay
+ *   that leaves threads running makes the loader restart itself through kaiHEN.
+ *   Per-NRO process, FS and SM handles come from a HEN homebrew session opened
+ *   through RO, exactly like hbloader. heap_size.bin sizes the loader's heap,
+ *   resized in place between overlays.
+ *
+ *   For the latest updates and contributions, visit the project's GitHub repository.
+ *   (GitHub Repository: https://github.com/ppkantorski/nx-ovlloader)
+ *
+ *   Note: Please be aware that this notice cannot be altered or removed. It is a part
+ *   of the project's documentation and must remain intact.
+ *
+ *  Licensed under ISC (see LICENSE.md)
+ *  Copyright (c) 2017-2018 nx-hbloader Authors
+ *  Copyright (c) 2020-2023 WerWolv
+ *  Copyright (c) 2024-2026 ppkantorski
+ ********************************************************************************/
+
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>

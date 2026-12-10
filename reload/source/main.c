@@ -1,18 +1,31 @@
-// SPDX-License-Identifier: GPL-2.0-only
-//
-// Ultrahand Reload for Switch 2: (re)starts nx-ovlloader, the kaiHEN plugin
-// /kaihen/plugins/ovll.nso, from the homebrew menu. On Switch 1 this was
-// nx-ovlreloader's NRO, which ended the loader through pm and launched it again;
-// on Switch 2 kaiHEN starts and stops its plugins itself (henRunPluginAction).
-//
-//   loader running  -> ForceRestart: ended at once, as on Switch 1 (an overlay
-//                      runs all the time, hidden, so the loader cannot answer a
-//                      polite stop until it returns), then started from its
-//                      current file
-//   loader stopped  -> Start (after an exit from the overlay menu, say)
-//
-// No interface, as on Switch 1: it does its work and returns to the homebrew
-// menu. How it went is written to /kaihen/ovl-reload.log.
+/********************************************************************************
+ * File: main.c (Ultrahand Reload)
+ * Author: ppkantorski
+ * Description:
+ *   Ultrahand Reload for Switch 2: (re)starts nx-ovlloader, the kaiHEN plugin
+ *   /kaihen/plugins/ovll.nso, from the homebrew menu. On Switch 1 this was
+ *   nx-ovlreloader's NRO, which ended the loader through pm and launched it again;
+ *   on Switch 2 kaiHEN starts and stops its plugins itself (henRunPluginAction).
+ *
+ *     loader running  -> ForceRestart: ended at once, as on Switch 1 (an overlay
+ *                        runs all the time, hidden, so the loader cannot answer a
+ *                        polite stop until it returns), then started from its
+ *                        current file
+ *     loader stopped  -> Start (after an exit from the overlay menu, say)
+ *
+ *   No interface, as on Switch 1: it does its work and returns to the homebrew
+ *   menu. How it went is written to /kaihen/ovl-reload.log.
+ *
+ *   For the latest updates and contributions, visit the project's GitHub repository.
+ *   (GitHub Repository: https://github.com/ppkantorski/nx-ovlloader)
+ *
+ *   Note: Please be aware that this notice cannot be altered or removed. It is a part
+ *   of the project's documentation and must remain intact.
+ *
+ *  Licensed under ISC (see LICENSE.md)
+ *  Copyright (c) 2026 ppkantorski
+ ********************************************************************************/
+
 #include <stdio.h>
 #include <string.h>
 

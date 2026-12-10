@@ -1,8 +1,24 @@
-/* SPDX-License-Identifier: ISC
- * Adapted from nx-hbloader/source/main.c loadNro at
- * 82b95122c5ae8dc059bf23893ba7623c72c86773.
- * Copyright 2017-2018 nx-hbloader Authors. See ../LICENSE.md.
- */
+/********************************************************************************
+ * File: cycle.c
+ * Author: ppkantorski
+ * Description:
+ *   One loader cycle: unload the last NRO, pick the next (the menu, or the one an NRO
+ *   asked for), map it, build its configuration and enter it.
+ *
+ *   Adapted from nx-hbloader/source/main.c loadNro at
+ *   82b95122c5ae8dc059bf23893ba7623c72c86773.
+ *
+ *   For the latest updates and contributions, visit the project's GitHub repository.
+ *   (GitHub Repository: https://github.com/ppkantorski/nx-ovlloader)
+ *
+ *   Note: Please be aware that this notice cannot be altered or removed. It is a part
+ *   of the project's documentation and must remain intact.
+ *
+ *  Licensed under ISC (see LICENSE.md)
+ *  Copyright (c) 2017-2018 nx-hbloader Authors
+ *  Copyright (c) 2026 ppkantorski
+ ********************************************************************************/
+
 #include "cycle.h"
 
 #include <stddef.h>

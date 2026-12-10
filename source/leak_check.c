@@ -1,4 +1,21 @@
-/* SPDX-License-Identifier: ISC */
+/********************************************************************************
+ * File: leak_check.c
+ * Author: ppkantorski
+ * Description:
+ *   The loader's process snapshots (leak_check.h): taken before the first NRO runs and
+ *   after each one returns and is unloaded, and compared in one pass over the two
+ *   memory maps (both in address order) to find what the NRO left behind.
+ *
+ *   For the latest updates and contributions, visit the project's GitHub repository.
+ *   (GitHub Repository: https://github.com/ppkantorski/nx-ovlloader)
+ *
+ *   Note: Please be aware that this notice cannot be altered or removed. It is a part
+ *   of the project's documentation and must remain intact.
+ *
+ *  Licensed under ISC (see LICENSE.md)
+ *  Copyright (c) 2026 ppkantorski
+ ********************************************************************************/
+
 #include "leak_check.h"
 
 #include <stddef.h>

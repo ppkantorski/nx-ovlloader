@@ -1,8 +1,24 @@
-/* SPDX-License-Identifier: ISC
- * Adapted from nx-hbloader/source/trampoline.s at
- * 82b95122c5ae8dc059bf23893ba7623c72c86773.
- * Copyright 2017-2018 nx-hbloader Authors. See ../LICENSE.md.
- */
+/********************************************************************************
+ * File: entry.h
+ * Author: ppkantorski
+ * Description:
+ *   hbloaderSwitch2Enter (entry.S): enters one NRO and comes back to the loader when
+ *   it ends.
+ *
+ *   Adapted from nx-hbloader/source/trampoline.s at
+ *   82b95122c5ae8dc059bf23893ba7623c72c86773.
+ *
+ *   For the latest updates and contributions, visit the project's GitHub repository.
+ *   (GitHub Repository: https://github.com/ppkantorski/nx-ovlloader)
+ *
+ *   Note: Please be aware that this notice cannot be altered or removed. It is a part
+ *   of the project's documentation and must remain intact.
+ *
+ *  Licensed under ISC (see LICENSE.md)
+ *  Copyright (c) 2017-2018 nx-hbloader Authors
+ *  Copyright (c) 2026 ppkantorski
+ ********************************************************************************/
+
 #ifndef NX_HBLOADER_SWITCH2_ENTRY_H
 #define NX_HBLOADER_SWITCH2_ENTRY_H
 

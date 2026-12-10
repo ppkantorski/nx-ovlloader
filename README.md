@@ -28,6 +28,19 @@ It is based on [nx-hbloader](https://github.com/switchbrew/nx-hbloader), with dy
 
 ---
 
+## Switch 2 (kaiHEN)
+
+On Switch 2, nx-ovlloader runs as a [kaiHEN](https://github.com/ouncebrew/kaihen) plugin instead of an Atmosphère sysmodule. kaiHEN starts it at boot under the migration system module's policy, which takes its memory from the system pool, as on Switch 1.
+
+- **Install:** copy the contents of `out/` to the SD card: `kaihen/plugins/ovll.nso` (the loader) and `switch/Ultrahand-Reload/Ultrahand-Reload.nro`.
+- **Ultrahand Reload:** starts the loader from the homebrew menu, or restarts it if it is running, through kaiHEN's plugin actions. The result is written to `/kaihen/ovl-reload.log`.
+- **Heap:** `/config/nx-ovlloader/heap_size.bin` is the loader's whole heap: 26 to 44 MB, 32 MB by default, set with Ultrahand's Overlay Memory slider. It is shared by the loader (2 MB), the overlay file and the 1080p display buffers (about 16.6 MB). The loader resizes it in place between overlays, without a restart. Values below 26 MB (such as Switch 1's 4 to 10 MB) are ignored, and values above 44 MB are capped.
+- **Overlay cleanup:** if an overlay exits and leaves threads running, the loader writes the reason to `/kaihen/ovl-cleanup.txt` and has kaiHEN restart it, so the overlay system comes back on its own.
+- **Logs:** `/kaihen/ovl-loader.log` (start-up, heap changes and failures).
+- **Flags:** `exit_flag.bin` and `reload_flag.bin` in `/config/nx-ovlloader/` work as on Switch 1.
+
+---
+
 ## Installation
 
 ### Recommended (Ultrahand full package)
@@ -71,43 +84,20 @@ sdmc:/
 
 ## Building from Source
 
+This branch builds the Switch 2 loader (below). The Switch 1 sysmodule (`ovll.nsp`) is built from the main branch.
+
 ### Prerequisites
 
-- [devkitPro](https://devkitpro.org) with `devkitA64` and `libnx`
+- [devkitPro](https://devkitpro.org) with `devkitA64`, libounce and the kaiHEN SDK (`libkaihen_plugin`), as set up by [ounce-devkit](https://github.com/ouncebrew/ounce-devkit)
 
-### 1. Clone
-
-```sh
-git clone --recurse-submodules https://github.com/ppkantorski/nx-ovlloader.git
-cd nx-ovlloader
-```
-
-### 2. Build
+### Build
 
 ```sh
 export DEVKITPRO=/opt/devkitpro
 make
 ```
 
-To build the full package with [nx-ovlreloader](https://github.com/ppkantorski/nx-ovlreloader), clone it into `external/nx-ovlreloader` and build it there too:
-
-```sh
-cd external/nx-ovlreloader
-export DEVKITPRO=/opt/devkitpro
-make
-```
-
-The Makefile uses all available CPU cores. The output is `ovll.nsp`, placed in `out/` with the Atmosphère folder layout.
-
-### 3. Distribute (optional)
-
-To make a zip that can be extracted straight to an SD card:
-
-```sh
-make dist
-```
-
-This creates `nx-ovlloader.zip` from the contents of `out/`.
+`make` builds `ovll.nso` and Ultrahand Reload (`reload/`) and lays them out in `out/` as they go on the SD card. `make clean` cleans both. To log every overlay switch to `/kaihen/ovl-loader.log` while debugging, uncomment `CFLAGS += -DOVLL_VERBOSE=1` in the Makefile.
 
 ---
 
