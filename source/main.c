@@ -12,7 +12,8 @@
  *   NROs are mapped the same way ounce-hbloader maps them: the file is staged
  *   in heap and mapped with ldrRoLoadNro, entered with hbloaderSwitch2Enter,
  *   and released with KaihenRoCommand_ReleaseJitCode + ldrRoUnloadNro. An overlay
- *   that leaves threads running makes the loader restart itself through kaiHEN.
+ *   that leaves threads running, or a reload request, makes the loader restart
+ *   itself through kaiHEN. Stop and restart from kaiHEN end the process at once.
  *   Per-NRO process, FS and SM handles come from a HEN homebrew session opened
  *   through RO, exactly like hbloader. heap_size.bin sizes the loader's heap,
  *   resized in place between overlays.
@@ -133,11 +134,12 @@ static size_t g_heap_size = 0;
 static u128 g_userIdStorage = 0;
 // Last heap_size.bin contents seen; a change resizes the heap and reloads the menu.
 static u64 g_seenHeapConfig = 0;
-// HEN graceful-exit support: the plugin publishes a service so HEN can ask it
-// to close, and waits on this event before tearing down the current overlay.
+// The plugin's service, so HEN lists it and can act on it. Exit requests are not accepted:
+// the loader runs inside the overlay (ovlmenu.ovl stays resident) and could never answer one.
+// HEN then ends the process at once, as pm does on Switch 1; the kernel and RO
+// (roSessionClose) release everything it held.
 static PluginService g_pluginService;
 static bool g_pluginServiceStarted = false;
-static Handle g_exitEvent = INVALID_HANDLE;
 
 static const char g_noticeText[] =
     "nx-ovlloader " VERSION "\0"
@@ -157,6 +159,11 @@ static Result openSdFilesystem(Handle root, FsFileSystem* out) {
     service.own_handle = false;
     return serviceDispatch(&service, 18, .out_num_objects = 1, .out_objects = &out->s);
 }
+
+// Only overlays with the Switch 2 signature ("ULTR2", appended by libultrahand) are loaded
+#define Switch2Signature        "ULTR2"
+#define Switch2SignatureSize    ((size_t)5)
+#define ResultNotSwitch2Overlay MAKERESULT(348, 2)
 
 static Result readImage(FsFileSystem* sd, const char* path, u8* staging, size_t capacity,
                  NroHeader* header) {
@@ -179,6 +186,14 @@ static Result readImage(FsFileSystem* sd, const char* path, u8* staging, size_t 
     }
 
     u64 count = 0;
+    if (R_SUCCEEDED(rc)) {
+        char tail[Switch2SignatureSize];
+        rc = fsFileRead(&file, file_size - (s64)Switch2SignatureSize, tail, sizeof(tail), FsReadOption_None, &count);
+        if (R_SUCCEEDED(rc) &&
+            (count != sizeof(tail) || memcmp(tail, Switch2Signature, Switch2SignatureSize) != 0)) {
+            rc = ResultNotSwitch2Overlay;
+        }
+    }
     if (R_SUCCEEDED(rc)) {
         rc = fsFileRead(&file, 0, staging, sizeof(NroStart) + sizeof(NroHeader), FsReadOption_None, &count);
         if (R_SUCCEEDED(rc) && count != sizeof(NroStart) + sizeof(NroHeader)) {
@@ -461,20 +476,10 @@ static Result releaseNros(void) {
     return rc;
 }
 
-// Minimal handler for the service that HEN uses to ask this plugin to exit.
-// The loader does not serve any client commands of its own.
+// The service's handler: the loader serves no commands of its own.
 static Result pluginServiceHandler(u32 command_id, const void* input, size_t input_size,
                                    void* output, size_t* output_size, void* context) {
     return MAKERESULT(Module_Libnx, LibnxError_NotFound);
-}
-
-// True when HEN has asked the plugin to close gracefully.
-static bool exitRequested(void) {
-    if (g_exitEvent == INVALID_HANDLE) {
-        return false;
-    }
-    s32 index = -1;
-    return R_SUCCEEDED(svcWaitSynchronization(&index, &g_exitEvent, 1, 0));
 }
 
 //-----------------------------------------------------------------------------
@@ -635,12 +640,13 @@ static NroThreads handleNroThreads(void) {
 // Asks kaiHEN to start this plugin again from its file. kaiHEN accepts at once and
 // acts on a thread of its own: it ends this process (or finds it ended) and
 // starts a new one.
-static void restartLoader(Service* hen) {
+static Result restartLoader(Service* hen) {
     HenPluginName name;
     memset(&name, 0, sizeof(name));
     strncpy(name.name, LoaderPluginName, sizeof(name.name) - 1);
     const Result rc = henRunPluginAction(hen, &name, HenPluginAction_ForceRestart);
     ovlLog("restart requested: rc=%08X", (unsigned)rc);
+    return rc;
 }
 
 static Result unloadImage(void* opaque, const HbloaderMappedImage* image) {
@@ -845,22 +851,22 @@ static Result runOverlays(Service* hen) {
     };
 
     for (;;) {
-        if (exitRequested()) {
-            ovlLog("graceful exit requested");
-            break;
-        }
         const HbloaderCycleResult ran = hbloaderSwitch2Step(&cycle, &platform, MenuPath);
         if (ran.stage != HBLOADER_CYCLE_OK) {
             // Missing/corrupt overlay (or a mapping hiccup): stay resident
             // and retry instead of exiting; the old reloader respawned the
             // process for this, but a plugin just waits in place.
             ovlLog("load fail: stage=%d rc=%08X path=%s", (int)ran.stage, ran.result, cycle.next_path[0] ? cycle.next_path : MenuPath);
+            // Refused (no ULTR2): skip it and load the menu instead, without the overlay's arguments
+            if (ran.result == ResultNotSwitch2Overlay && cycle.next_path[0] &&
+                strcmp(cycle.next_path, MenuPath) != 0) {
+                ovlLog("not a Switch 2 overlay (no ULTR2 signature): %s", cycle.next_path);
+                cycle.next_path[0] = 0;
+                cycle.next_argv[0] = 0;
+                continue;
+            }
             if (consumeFlag(&plat.sd, ExitFlagPath)) {
                 ovlLog("exit flag (on load fail)");
-                break;
-            }
-            if (exitRequested()) {
-                ovlLog("graceful exit requested (on load fail)");
                 break;
             }
             u64 cur = 0;
@@ -871,29 +877,22 @@ static Result runOverlays(Service* hen) {
                 g_seenHeapConfig = cur;
             }
             consumeFlag(&plat.sd, ReloadFlagPath);
-            if (g_exitEvent != INVALID_HANDLE) {
-                s32 waitIndex = -1;
-                Result waitRc = svcWaitSynchronization(&waitIndex, &g_exitEvent, 1, RetrySleepNs);
-                if (R_SUCCEEDED(waitRc)) {
-                    ovlLog("graceful exit requested");
-                    break;
-                }
-            } else {
-                svcSleepThread(RetrySleepNs);
-            }
+            svcSleepThread(RetrySleepNs);
             continue;
         }
         ovlTrace("overlay returned: result=%u", ran.result);
-        if (exitRequested()) {
-            ovlLog("graceful exit requested");
-            break;
-        }
         // The overlay returned and was unloaded; honor the control flags.
         if (consumeFlag(&plat.sd, ExitFlagPath)) {
             ovlLog("exit flag");
             break;
         }
         bool reload = consumeFlag(&plat.sd, ReloadFlagPath);
+        // A reload starts a fresh process, as nx-ovlreloader does on Switch 1, so anything the
+        // overlay left behind (handles, sessions, mappings) goes with the old one. If kaiHEN
+        // refuses, the menu is reloaded in place.
+        if (reload && R_SUCCEEDED(restartLoader(plat.hen))) {
+            svcExitProcess();
+        }
         u64 cur = 0;
         if (readU64File(&plat.sd, HeapConfigPath, &cur) && isValidHeapSize(cur)) {
             if (cur != g_seenHeapConfig) {
@@ -987,16 +986,11 @@ int main(void) {
         return rc;
     }
 
-    // Publish a service so HEN can ask this plugin to close gracefully.
-    // Without it HEN ends the process, which skips the overlay unload below.
+    // Publish the service (see g_pluginService: stop and restart end the process at once)
     if (control_session != INVALID_HANDLE) {
         rc = pluginServiceStart(&g_pluginService, control_session, pluginServiceHandler, NULL);
         if (R_SUCCEEDED(rc)) {
             g_pluginServiceStarted = true;
-            rc = pluginServiceAcceptExit(&g_pluginService, &g_exitEvent);
-            if (R_FAILED(rc)) {
-                g_exitEvent = INVALID_HANDLE;
-            }
         }
     }
 
