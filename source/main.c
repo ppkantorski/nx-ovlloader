@@ -141,6 +141,24 @@ static u64 g_seenHeapConfig = 0;
 static PluginService g_pluginService;
 static bool g_pluginServiceStarted = false;
 
+// The module name header (the block at the start of the read-only segment, which the linker
+// otherwise writes from the file name), with the version in a field of its own after the name:
+// {0, length, "ovll"}, then, 4-aligned, {"NXVR", length, version}. Ultrahand and ovl-sysmodules
+// read the loader's version there (ult::module::version). kaiHEN goes by the file name.
+typedef struct {
+    u32  nameZero;
+    u32  nameLength;
+    char name[8];                          // "ovll", NUL, padding to 4
+    char versionMagic[4];                  // "NXVR"
+    u32  versionLength;
+    char version[sizeof(VERSION)];
+} OvllModuleHeader;
+__attribute__((section(".nx-module-name"), used, aligned(4)))
+static const OvllModuleHeader g_moduleHeader = {
+    0, sizeof("ovll") - 1, "ovll",
+    {'N', 'X', 'V', 'R'}, sizeof(VERSION) - 1, VERSION,
+};
+
 static const char g_noticeText[] =
     "nx-ovlloader " VERSION "\0"
     "What gives an idea power? Its origin? Its truth? Its reach? No. Its ability to collapse, reassemble, and still mean the same thing.";
