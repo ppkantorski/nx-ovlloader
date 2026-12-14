@@ -56,7 +56,7 @@ static const char ReloadFlagPath[] = "/config/nx-ovlloader/reload_flag.bin";
 #define PageSize ((size_t)0x1000)
 // The syscalls this process may make: kaiHEN starts every plugin under the migration
 // module's signed policy (0x040000000000003a), whose ACI0 kernel capabilities (in
-// /kaihen/plugin-packages/ovll.nsp, main.npdm) allow 0x01-0x29, 0x34-0x35, 0x40-0x45
+// /kaihen/plugins/ovll/ovll.nsp, main.npdm) allow 0x01-0x29, 0x34-0x35, 0x40-0x45
 // and 0x51-0x52. Bit n of word n / 64. libnx code chooses its paths from these hints
 // (jitCreate, envIsSyscallHinted), and a syscall the policy forbids ends the process,
 // so overlays are told exactly these.
@@ -261,13 +261,15 @@ static bool isValidHeapSize(u64 size) {
 }
 
 // heap_size.bin on Switch 2 is the loader's whole heap (Ultrahand's slider:
-// 26-44 MiB), not Switch 1's overlay heap. The loader keeps 2 MiB, the overlay
+// 32-44 MiB), not Switch 1's overlay heap. The loader keeps 2 MiB, the overlay
 // file ~2 MiB and Ultrahand's 1080p display buffers ~16.6 MiB of it, so below
-// 26 MiB Ultrahand has under 4 MiB left. It comes out of the System pool, as on
-// Switch 1, so the top is kept to 44 MiB. Returns 0 for a value to ignore
-// (a Switch 1 size such as 4-10 MiB, or one that is not a heap size).
+// 32 MiB Ultrahand has 8 MiB or less left (no full colour, little room for a
+// 1080p wallpaper). It comes out of the System pool, as on Switch 1, so the top
+// is kept to 44 MiB. Returns 0 for a value to ignore (a Switch 1 size such as
+// 4-10 MiB, an older 26-30 MiB setting, or one that is not a heap size): the
+// heap then stays at the 32 MiB it starts with.
 #define HeapStepBytes    ((size_t)0x200000)
-#define HeapMinBytes     ((size_t)0x1A00000)   // 26 MiB
+#define HeapMinBytes     ((size_t)0x2000000)   // 32 MiB
 #define HeapDefaultBytes ((size_t)0x2000000)   // 32 MiB
 #define HeapMaxBytes     ((size_t)0x2C00000)   // 44 MiB
 static size_t configuredHeapSize(u64 value) {
@@ -971,7 +973,8 @@ void __libnx_initheap(void) {
     // 16.6 MB). A size the process's memory limit refuses only fails the call, so
     // it steps down, to 16 MiB at worst. heap_size.bin, read once the SD card is
     // open, then sets the size Ultrahand chose.
-    static const size_t kHeapSizes[] = { HeapDefaultBytes, 0x1C00000, HeapMinBytes, 0x1800000, 0x1000000 };   // 32, 28, 26, 24, 16 MiB
+    // (The steps below 32 MiB are only for a system that refuses 32; no setting asks for them.)
+    static const size_t kHeapSizes[] = { HeapDefaultBytes, 0x1C00000, 0x1A00000, 0x1800000, 0x1000000 };   // 32, 28, 26, 24, 16 MiB
     void* base = NULL;
     for (size_t i = 0; i < sizeof(kHeapSizes) / sizeof(kHeapSizes[0]); i++) {
         const size_t size = kHeapSizes[i];
