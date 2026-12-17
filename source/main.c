@@ -3,7 +3,7 @@
  * Author: ppkantorski
  * Description:
  *   nx-ovlloader: overlay NRO loader for Switch 2, built as a kaiHEN plugin
- *   (/kaihen/plugins/ovll.nso). Chainloads sdmc:/switch/.overlays/ovlmenu.ovl.
+ *   (/kaihen/plugins/ovll/ovll.nso). Chainloads sdmc:/switch/.overlays/ovlmenu.ovl.
  *
  *   Packaging/startup mirrors kaihen-ftpd-plugin: a plain NSO via elf2nso with
  *   no custom NPDM (ns2jb cannot use one), pluginRuntimeInitialize() plus empty
@@ -65,21 +65,57 @@ static const u64 PolicySyscallHints[3] = {
     UINT64_C(0x000000000006003f),   // 0x40-0x45, 0x51, 0x52
     0,
 };
-// The loader's own plugin name (/kaihen/plugins/ovll.nso), for kaiHEN's plugin actions.
+// The loader's own plugin name (/kaihen/plugins/ovll/ovll.nso), for kaiHEN's plugin actions.
 #define LoaderPluginName "ovll"
 #define RetrySleepNs 1000000000ULL
 #define HenPollSleepNs 100000000ULL
 
-// Boot log for bring-up: truncated at plugin start, appended afterwards.
+// The loader's log: started afresh each time the loader starts, appended afterwards.
 // The loader also writes /kaihen/ovl-cleanup.txt (leak reports) per unload.
+//
+// It opens no FS session of its own: the log is written through the SD file system the
+// loader opens from HEN's FS root once HEN's homebrew session is there (runOverlays), as
+// everything else it reads and writes. An FS session a plugin opens before it signals ready
+// and holds through kaiHEN's startup could hang the boot at "Loading kaiHEN" (reported:
+// HEN never got its FS root; with no FS until after the startup, every boot came up). Lines
+// logged before then are kept in g_logEarly and written first.
 static const char LoaderLogPath[] = "/kaihen/ovl-loader.log";
 
-static FsFileSystem g_logFs;
-static bool g_logFsOpen = false;
+static FsFileSystem* g_logSd = NULL;   // plat.sd while it is open
+static char g_logEarly[2048];
+static size_t g_logEarlyLen = 0;
+
+static void ovlLogWrite(const char* text, size_t len) {
+    FsFile f;
+    Result rc = fsFsOpenFile(g_logSd, LoaderLogPath, FsOpenMode_Write | FsOpenMode_Append, &f);
+    if (R_FAILED(rc)) {
+        if (R_FAILED(fsFsCreateFile(g_logSd, LoaderLogPath, 0, 0)))
+            return;
+        rc = fsFsOpenFile(g_logSd, LoaderLogPath, FsOpenMode_Write | FsOpenMode_Append, &f);
+        if (R_FAILED(rc))
+            return;
+    }
+    s64 size = 0;
+    if (R_SUCCEEDED(fsFileGetSize(&f, &size)) && size >= 0)
+        fsFileWrite(&f, (u64)size, text, len, FsWriteOption_Flush);
+    fsFileClose(&f);
+}
+
+// From here on the log is written through sd (the previous start's log is replaced)
+static void ovlLogStart(FsFileSystem* sd) {
+    g_logSd = sd;
+    fsFsDeleteFile(sd, LoaderLogPath);
+    if (g_logEarlyLen)
+        ovlLogWrite(g_logEarly, g_logEarlyLen);
+    g_logEarlyLen = 0;
+}
+
+// sd is about to be closed: lines after this are kept in g_logEarly again
+static void ovlLogStop(void) {
+    g_logSd = NULL;
+}
 
 static void ovlLogV(const char* fmt, va_list ap) {
-    if (!g_logFsOpen)
-        return;
     char line[256];
     int n = vsnprintf(line, sizeof(line) - 2, fmt, ap);
     if (n < 0)
@@ -90,19 +126,12 @@ static void ovlLogV(const char* fmt, va_list ap) {
     line[len++] = '\n';
     line[len] = '\0';
 
-    FsFile f;
-    Result rc = fsFsOpenFile(&g_logFs, LoaderLogPath, FsOpenMode_Write | FsOpenMode_Append, &f);
-    if (R_FAILED(rc)) {
-        if (R_FAILED(fsFsCreateFile(&g_logFs, LoaderLogPath, 0, 0)))
-            return;
-        rc = fsFsOpenFile(&g_logFs, LoaderLogPath, FsOpenMode_Write | FsOpenMode_Append, &f);
-        if (R_FAILED(rc))
-            return;
+    if (g_logSd) {
+        ovlLogWrite(line, len);
+    } else if (g_logEarlyLen + len <= sizeof(g_logEarly)) {   // (a full buffer drops the line)
+        memcpy(g_logEarly + g_logEarlyLen, line, len);
+        g_logEarlyLen += len;
     }
-    s64 size = 0;
-    if (R_SUCCEEDED(fsFileGetSize(&f, &size)) && size >= 0)
-        fsFileWrite(&f, (u64)size, line, len, FsWriteOption_Flush);
-    fsFileClose(&f);
 }
 
 static void ovlLog(const char* fmt, ...) {
@@ -835,6 +864,8 @@ static Result runOverlays(Service* hen) {
     }
     rc = openSdFilesystem(root, &plat.sd);
     svcCloseHandle(root);
+    if (R_SUCCEEDED(rc))
+        ovlLogStart(&plat.sd);
     ovlLog("sd open: rc=%08X", (unsigned)rc);
     if (R_FAILED(rc)) {
         svcCloseHandle(plat.process);
@@ -845,6 +876,7 @@ static Result runOverlays(Service* hen) {
     rc = henGetFilesystemRoot(hen, &plat.nro_root);
     ovlLog("nro root: rc=%08X", (unsigned)rc);
     if (R_FAILED(rc)) {
+        ovlLogStop();
         fsFsClose(&plat.sd);
         svcCloseHandle(plat.process);
         plat.process = INVALID_HANDLE;
@@ -948,6 +980,7 @@ static Result runOverlays(Service* hen) {
     if (plat.sm != INVALID_HANDLE) {
         svcCloseHandle(plat.sm);
     }
+    ovlLogStop();
     fsFsClose(&plat.sd);
     svcCloseHandle(plat.process);
     plat.process = INVALID_HANDLE;
@@ -959,7 +992,6 @@ static Result runOverlays(Service* hen) {
 // the heap is larger so overlay files can stage in it.
 u32 __nx_applet_type = AppletType_None;
 size_t __nx_heap_size = 0x1000000;
-u32 __nx_fs_num_sessions = 3;
 void __appInit(void) {}
 void __appExit(void) {}
 
@@ -996,6 +1028,15 @@ void __libnx_initheap(void) {
 
 
 int main(void) {
+    // Under migration's policy (plugins' policy today) the main thread, which runs the overlays,
+    // starts at 58 (0x3A). Under a policy with more cores (bsdsocket's, should HEN ever run its
+    // plugins under it) it would start at that policy's main priority (53). Keep 0x3A either way,
+    // so the overlay's order against HEN's and Tesla's 0x2C threads stays exactly as it is.
+    s32 startPriority = 0;
+    if (R_SUCCEEDED(svcGetThreadPriority(&startPriority, CUR_THREAD_HANDLE)) && startPriority != 0x3A) {
+        svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3A);
+    }
+
     if (!g_heap_base) {
         return 1;
     }
@@ -1015,27 +1056,21 @@ int main(void) {
         }
     }
 
-    rc = fsInitialize();
-    if (R_FAILED(rc)) {
-        pluginRuntimeExit();
-        return rc;
-    }
-
-    // Boot log: truncate any previous boot's log, then append.
-    if (R_SUCCEEDED(fsOpenSdCardFileSystem(&g_logFs))) {
-        g_logFsOpen = true;
-        fsFsDeleteFile(&g_logFs, LoaderLogPath);
-    }
+    // (no FS session before kaiHEN's startup is over: see the log above)
     ovlLog("ovll " VERSION " start");
+    {
+        u64 coreMask = 0, programId = 0;
+        s32 nowPriority = 0;
+        svcGetInfo(&coreMask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&programId, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
+        svcGetThreadPriority(&nowPriority, CUR_THREAD_HANDLE);
+        ovlLog("policy %016llX: core mask 0x%llX, main priority %d (started at %d)",
+               (unsigned long long)programId, (unsigned long long)coreMask, (int)nowPriority, (int)startPriority);
+    }
 
     rc = ldrRoInitialize();
     ovlLog("ldrRo init: rc=%08X", (unsigned)rc);
     if (R_FAILED(rc)) {
-        if (g_logFsOpen) {
-            fsFsClose(&g_logFs);
-            g_logFsOpen = false;
-        }
-        fsExit();
         pluginRuntimeExit();
         return rc;
     }
@@ -1075,11 +1110,6 @@ int main(void) {
         g_pluginServiceStarted = false;
     }
     ldrRoExit();
-    if (g_logFsOpen) {
-        fsFsClose(&g_logFs);
-        g_logFsOpen = false;
-    }
-    fsExit();
     pluginRuntimeExit();
     return R_FAILED(rc) ? 1 : 0;
 }

@@ -3,7 +3,7 @@
  * Author: ppkantorski
  * Description:
  *   Ultrahand Reload for Switch 2: (re)starts nx-ovlloader, the kaiHEN plugin
- *   /kaihen/plugins/ovll.nso, from the homebrew menu. On Switch 1 this was
+ *   /kaihen/plugins/ovll/ovll.nso, from the homebrew menu. On Switch 1 this was
  *   nx-ovlreloader's NRO, which ended the loader through pm and launched it again;
  *   on Switch 2 kaiHEN starts and stops its plugins itself (henRunPluginAction).
  *

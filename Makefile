@@ -8,7 +8,7 @@
 #   make clean
 #
 # Install: copy the contents of out/ to the SD card:
-#   out/kaihen/plugins/ovll.nso                          the loader (a kaiHEN plugin)
+#   out/kaihen/plugins/ovll/ovll.nso                     the loader (a kaiHEN plugin)
 #   out/switch/Ultrahand-Reload/Ultrahand-Reload.nro     (re)starts it from the homebrew menu
 #
 # Packaging/startup mirrors kaihen-ftpd-plugin: a plain NSO via elf2nso with
@@ -75,8 +75,8 @@ DIST_ZIP := $(TARGET)-ounce.zip
 .PHONY: all clean reload dist sdout ounce
 all: $(TARGET).nso reload
 	@rm -rf out/
-	@mkdir -p out/kaihen/plugins out/switch/Ultrahand-Reload
-	@cp $(TARGET).nso out/kaihen/plugins/$(TARGET).nso
+	@mkdir -p out/kaihen/plugins/$(TARGET) out/switch/Ultrahand-Reload
+	@cp $(TARGET).nso out/kaihen/plugins/$(TARGET)/$(TARGET).nso
 	@cp reload/Ultrahand-Reload.nro out/switch/Ultrahand-Reload/Ultrahand-Reload.nro
 	@echo "built ... out/ (Switch 2)"
 
