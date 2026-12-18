@@ -297,11 +297,11 @@ ifneq ($(wildcard $(DEVKITPRO)/libnx/switch_rules),)
 	@$(MAKE) --no-print-directory -C $(RELOADER_DIR) clean
 endif
 endif
+# Ultrahand-Reload (reload/, Switch 2) is removed here directly rather than by its own
+# clean, which left Ultrahand-Reload.nro and .nacp behind.
 ifeq ($(CLEAN_OUNCE),1)
 	@rm -rf build_switch2 $(TARGET)-ounce.zip
-ifneq ($(wildcard $(DEVKITPRO)/libounce/switch2_rules),)
-	@$(MAKE) --no-print-directory -C reload clean
-endif
+	@rm -rf reload/build $(addprefix reload/Ultrahand-Reload.,nro nacp elf nso npdm nsp)
 endif
 	@rm -rf out/ $(TARGET).nso
 endif
