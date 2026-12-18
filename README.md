@@ -84,20 +84,28 @@ sdmc:/
 
 ## Building from Source
 
-This branch builds the Switch 2 loader (below). The Switch 1 sysmodule (`ovll.nsp`) is built from the main branch.
+One tree builds both consoles: `source/` is the Switch 1 sysmodule, `source/switch2/` the Switch 2 kaiHEN plugin.
 
 ### Prerequisites
 
-- [devkitPro](https://devkitpro.org) with `devkitA64`, libounce and the kaiHEN SDK (`libkaihen_plugin`), as set up by [ounce-devkit](https://github.com/ouncebrew/ounce-devkit)
+- [devkitPro](https://devkitpro.org) with `devkitA64` and `libnx` (Switch 1)
+- For Switch 2, also libounce and the kaiHEN SDK (`libkaihen_plugin`), as set up by [ounce-devkit](https://github.com/ouncebrew/ounce-devkit)
+- The nx-ovlreloader submodule for Switch 1: `git submodule update --init`
 
 ### Build
 
 ```sh
 export DEVKITPRO=/opt/devkitpro
-make
+make            # or make nx: Switch 1
+make ounce      # Switch 2
 ```
 
-`make` builds `ovll.nso` and Ultrahand Reload (`reload/`) and lays them out in `out/` as they go on the SD card. `make clean` cleans both. To log every overlay switch to `/kaihen/ovl-loader.log` while debugging, uncomment `CFLAGS += -DOVLL_VERBOSE=1` in the Makefile.
+- `make` / `make nx` builds the sysmodule (`ovll.nsp`) and nx-ovlreloader, and lays them out in `out/` as they go on the SD card.
+- `make ounce` builds `ovll.nso` and Ultrahand Reload (`reload/`) and lays them out in `out/`.
+- `make dist` (or `make ounce dist`) zips `out/` as `ovll-nx.zip` (or `ovll-ounce.zip`).
+- `make clean` cleans both consoles; `make nx clean` / `make ounce clean` just that one.
+- The two consoles write the same file names, so build one at a time.
+- To log every overlay switch on Switch 2 to `/kaihen/ovl-loader.log` while debugging, uncomment `-DOVLL_VERBOSE=1` in the Makefile.
 
 ---
 
