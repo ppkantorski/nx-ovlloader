@@ -91,6 +91,8 @@ SOURCES		:=	source/switch2
 ARCH		:=	$(SWITCH2_CPU) -mtp=soft -fPIE
 CFLAGS		:=	-g -Wall -Wextra -Wno-unused-parameter -O2 -ffunction-sections -fdata-sections \
 			$(ARCH) $(CPPFLAGS) -I$(LIBNX)/include -DVERSION=\"v$(APP_VERSION)\" -DNDEBUG
+# The version in the module header, without the "v" (as sys-tune and sys-haze write it)
+CFLAGS		+=	-DMODULE_VERSION=\"$(APP_VERSION)\"
 # Bring-up: log every overlay switch to /kaihen/ovl-loader.log (each line an SD write)
 #CFLAGS		+=	-DOVLL_VERBOSE=1
 ASFLAGS		:=	-g $(ARCH)
