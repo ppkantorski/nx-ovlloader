@@ -7,3 +7,9 @@ build/
 *.db
 *.zip
 *~
+*.lst
+/out
+*.nro
+*.nacp
+*.map
+build_switch2/
