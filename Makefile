@@ -3,9 +3,9 @@
 #
 #   make / make nx      Switch 1: the Atmosphere sysmodule (ovll.nsp, from ovll.json) and
 #                       nx-ovlreloader (external/nx-ovlreloader), laid out in out/
-#   make ounce          Switch 2: the kaiHEN plugin (ovll.nso, libounce) and Ultrahand
+#   make ounce          Switch 2: the kaiHEN plugin (nx-ovlloader.nso, libounce) and Ultrahand
 #                       Reload (reload/), laid out in out/
-#   make dist           out/ zipped as ovll-nx.zip (make ounce dist: ovll-ounce.zip)
+#   make dist           out/ zipped as ovll-nx.zip (make ounce dist: nx-ovlloader-ounce.zip)
 #   make sdout          the same as make dist
 #   make clean          both consoles (make nx clean / make ounce clean: just that one)
 #
@@ -13,7 +13,8 @@
 #   Switch 1: atmosphere/contents/420000000007E51A/exefs.nsp, toolbox.json, flags/boot2.flag
 #             atmosphere/contents/420000000007E51B/exefs.nsp      (nx-ovlreloader)
 #             switch/Ultrahand-Reload/Ultrahand-Reload.nro
-#   Switch 2: kaihen/plugins/ovll/ovll.nso                         (kaiHEN starts it at boot)
+#   Switch 2: kaihen/plugins/nx-ovlloader/nx-ovlloader.nso         (kaiHEN starts it at boot;
+#             an old kaihen/plugins/ovll/ovll.nso, up to 2.0.4, is renamed .old by it)
 #             switch/Ultrahand-Reload/Ultrahand-Reload.nro         ((re)starts it from hbmenu)
 #
 # Sources: source/ (Switch 1, as upstream nx-hbloader's layout) and source/switch2/ (the kaiHEN
@@ -48,7 +49,13 @@ else
 include $(DEVKITPRO)/libnx/switch_rules
 endif
 
+# Switch 2: kaiHEN names the plugin by its file (kaihen/plugins/<name>/<name>.nso). Switch 1
+# keeps ovll (ovll.json; the sysmodule goes by its title ID).
+ifeq ($(SWITCH2),1)
+TARGET		:=	nx-ovlloader
+else
 TARGET		:=	ovll
+endif
 APP_VERSION	:=	2.0.4
 
 # toolbox.json carries the Switch 1 version: the build keeps it in step with APP_VERSION, and
@@ -300,8 +307,8 @@ endif
 # Ultrahand-Reload (reload/, Switch 2) is removed here directly rather than by its own
 # clean, which left Ultrahand-Reload.nro and .nacp behind.
 ifeq ($(CLEAN_OUNCE),1)
-	@rm -rf build_switch2 $(TARGET)-ounce.zip
+	@rm -rf build_switch2 nx-ovlloader-ounce.zip ovll-ounce.zip
 	@rm -rf reload/build $(addprefix reload/Ultrahand-Reload.,nro nacp elf nso npdm nsp)
 endif
-	@rm -rf out/ $(TARGET).nso
+	@rm -rf out/ nx-ovlloader.nso ovll.nso
 endif

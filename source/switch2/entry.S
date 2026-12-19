@@ -5,7 +5,8 @@
  *   hbloaderSwitch2Enter (entry.h): enters one NRO with the homebrew loader ABI on its
  *   own stack and comes back to the loader when it returns or exits through libnx,
  *   with the loader's stack and callee-saved registers restored. __libnx_exception_entry
- *   passes exceptions to the running NRO. Adapted from nx-hbloader/source/trampoline.s.
+ *   hands an exception in the running NRO to ovllOverlayCrashed (main.c), which restarts
+ *   the loader. Adapted from nx-hbloader/source/trampoline.s.
  *
  *   For the latest updates and contributions, visit the project's GitHub repository.
  *   (GitHub Repository: https://github.com/ppkantorski/nx-ovlloader)
@@ -75,7 +76,33 @@ __libnx_exception_entry:
     adrp x7, .Lactive_nro_entry
     ldr x7, [x7, :lo12:.Lactive_nro_entry]
     cbz x7, 1f
-    br x7
+    /* The running overlay faulted. Its own handler could only end the process, which leaves
+     * no overlay system until Ultrahand Reload, so the loader recovers instead
+     * (ovllOverlayCrashed in main.c: kaiHEN restarts the loader). The first thread to fault
+     * claims g_crashOnce and runs it on g_crashStack; it never returns. Any other thread
+     * that faults meanwhile sleeps until the process ends. Nothing here runs unless an
+     * overlay crashes. */
+    adrp x8, g_crashOnce
+    add x8, x8, :lo12:g_crashOnce
+2:
+    ldaxr w9, [x8]
+    cbnz w9, 3f
+    mov w9, #1
+    stlxr w10, w9, [x8]
+    cbnz w10, 2b
+    adrp x8, g_crashStack
+    add x8, x8, :lo12:g_crashStack
+    add x8, x8, #0x4000
+    mov sp, x8
+    bl ovllOverlayCrashed
+    b .
+3:
+    clrex
+4:
+    mov x0, #-1
+    lsr x0, x0, #1  /* the longest sleep */
+    svc 0x0B        /* svcSleepThread */
+    b 4b
 1:
     mov w0, #0xf801 /* KERNELRESULT(UnhandledUserInterrupt) */
     svc 0x28        /* svcReturnFromException */

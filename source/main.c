@@ -9,6 +9,19 @@
 #define HEAP_CONFIG_PATH "/config/nx-ovlloader/heap_size.bin"
 #define EXIT_FLAG_PATH   "/config/nx-ovlloader/exit_flag.bin"
 #define RELOAD_FLAG_PATH "/config/nx-ovlloader/reload_flag.bin"
+// Ultrahand's flag for a restart that is not a boot: it shows "Ultrahand has restarted." and skips
+// its boot commands. Set only when the loader recovers on its own (an overlay that would not load,
+// or that crashed).
+#define ULTRAHAND_FLAGS_DIR    "/config/ultrahand/flags"
+#define RELOADING_FLAG_PATH    "/config/ultrahand/flags/RELOADING.flag"
+#define RELOADER_PROGRAM_ID    0x420000000007E51BULL
+// An overlay that will not load (locked while it is still being copied, say) is tried this many
+// more times, LOAD_RETRY_SLEEP_NS apart, before the loader goes back to the overlay menu.
+#define LOAD_RETRY_LIMIT       2
+#define LOAD_RETRY_SLEEP_NS    1000000000ULL
+// A crash of the overlay menu this soon after the loader started is not recovered from: the
+// restart would only load the menu again (a damaged ovlmenu.ovl would restart forever).
+#define CRASH_LOOP_GUARD_NS    10000000000ULL
 
 const char g_noticeText[] =
     "nx-ovlloader " VERSION "\0"
@@ -53,6 +66,13 @@ static const u64 ADDR_LIMIT = 0x4000000000ull;  // 256GB limit
 
 // Cache HOS version - firmware version doesn't change without reboot
 static u64 s_hosVersion = 0;
+
+// For the crash path (ovllOverlayCrashed)
+static u64  g_loaderStartTick = 0;
+static bool g_runningMenu = false;
+// Used by trampoline.s: the first thread to fault runs ovllOverlayCrashed on this stack.
+u8  g_crashStack[0x4000] __attribute__((aligned(16)));
+u32 g_crashOnce = 0;
 
 #define M EntryFlag_IsMandatory
 
@@ -199,6 +219,49 @@ void __wrap_exit(void) {
         g_sdmc_initialized = false;
     }
     
+    svcExitProcess();
+    __builtin_unreachable();
+}
+
+// Leaves Ultrahand's RELOADING flag for the menu that loads next (see RELOADING_FLAG_PATH).
+static void markReloading(void) {
+    if (!g_sdmc_initialized) {
+        if (R_FAILED(fsOpenSdCardFileSystem(&g_sdmc)))
+            return;
+        g_sdmc_initialized = true;
+    }
+    if (R_FAILED(fsFsCreateFile(&g_sdmc, RELOADING_FLAG_PATH, 0, 0))) {
+        // (Already there is fine; a missing folder is made once.)
+        fsFsCreateDirectory(&g_sdmc, "/config");
+        fsFsCreateDirectory(&g_sdmc, "/config/ultrahand");
+        fsFsCreateDirectory(&g_sdmc, ULTRAHAND_FLAGS_DIR);
+        fsFsCreateFile(&g_sdmc, RELOADING_FLAG_PATH, 0, 0);
+    }
+}
+
+// Called from __libnx_exception_entry (trampoline.s) when an exception reaches the loader while
+// an overlay is mapped, in place of the overlay's own handler, which could only end the process
+// and leave no overlay system until Ultrahand Reload. Does what Ultrahand Reload does: starts
+// nx-ovlreloader, which starts the loader again once this process has ended, with RELOADING.flag
+// set so Ultrahand shows "Ultrahand has restarted.". Runs only on a crash, so it costs nothing
+// otherwise. Uses no stdio or malloc: the faulting thread may be the overlay's. Never returns.
+void ovllOverlayCrashed(void) {
+    if (g_runningMenu && armTicksToNs(armGetSystemTick() - g_loaderStartTick) < CRASH_LOOP_GUARD_NS)
+        svcExitProcess();
+
+    markReloading();
+    if (R_SUCCEEDED(smInitialize())) {
+        if (R_SUCCEEDED(pmshellInitialize())) {
+            NcmProgramLocation programLocation = {
+                .program_id = RELOADER_PROGRAM_ID,
+                .storageID = NcmStorageId_None,
+            };
+            u64 pid = 0;
+            pmshellLaunchProgram(0, &programLocation, &pid);
+            pmshellExit();
+        }
+        smExit();
+    }
     svcExitProcess();
     __builtin_unreachable();
 }
@@ -388,8 +451,6 @@ void loadNro(void) {
     if (!g_nextArgv[0])
         __builtin_memcpy(g_nextArgv,    DEFAULT_NRO, sizeof(DEFAULT_NRO));
 
-    __builtin_memcpy(g_argv, g_nextArgv, sizeof g_argv);
-
     uint8_t *nrobuf = (uint8_t*) g_heapAddr;
 
     header = (NroHeader*) (nrobuf + sizeof(NroStart));
@@ -402,28 +463,61 @@ void loadNro(void) {
         g_sdmc_initialized = true;
     }
 
-    FsFile fd;
-    rc = fsFsOpenFile(&g_sdmc, g_nextNroPath + 5, FsOpenMode_Read, &fd);
-    if (R_FAILED(rc)) {
-        // Clear flag before exiting on error
-        __atomic_clear(&g_loading, __ATOMIC_SEQ_CST);
-        exit(1);
+    int loadRetries = 0;
+    u32 badImage = 0;
+    for (;;) {
+        __builtin_memcpy(g_argv, g_nextArgv, sizeof g_argv);
+        g_runningMenu = strcmp(g_nextNroPath, DEFAULT_NRO) == 0;
+
+        FsFile fd;
+        rc = fsFsOpenFile(&g_sdmc, g_nextNroPath + 5, FsOpenMode_Read, &fd);
+        badImage = 0;
+        if (R_SUCCEEDED(rc)) {
+            // Read file in one go
+            u64 bytes_read = 0;
+            rc = fsFileRead(&fd, 0, nrobuf, g_heapSize, FsReadOption_None, &bytes_read);
+            fsFileClose(&fd);
+
+            // An incomplete file (one still being copied) is refused here: the whole image the
+            // header describes must have been read, or the rest of it would be whatever the
+            // heap held before.
+            if (R_FAILED(rc) || bytes_read < sizeof(NroStart) + sizeof(NroHeader))
+                badImage = 4;
+            else if (header->magic != NROHEADER_MAGIC)
+                badImage = 5;
+            else if (header->size > bytes_read)
+                badImage = 4;
+        }
+
+        if (R_SUCCEEDED(rc) && !badImage)
+            break;
+
+        if (g_runningMenu) {
+            // The menu itself: as before
+            if (R_FAILED(rc) && !badImage) {
+                // Clear flag before exiting on error
+                __atomic_clear(&g_loading, __ATOMIC_SEQ_CST);
+                exit(1);
+            }
+            fatalThrow(MAKERESULT(Module_HomebrewLoader, badImage ? badImage : 4));
+        }
+
+        // An overlay that would not load (missing, incomplete, or locked while it is still being
+        // copied): try it a little longer, as a copy in progress ends, then go back to the
+        // overlay menu, which says "Ultrahand has restarted." as after Ultrahand Reload.
+        if (loadRetries < LOAD_RETRY_LIMIT) {
+            loadRetries++;
+            svcSleepThread(LOAD_RETRY_SLEEP_NS);
+            continue;
+        }
+        markReloading();
+        __builtin_memcpy(g_nextNroPath, DEFAULT_NRO, sizeof(DEFAULT_NRO));
+        __builtin_memcpy(g_nextArgv,    DEFAULT_NRO, sizeof(DEFAULT_NRO));
+        loadRetries = 0;
     }
 
     // Reset NRO path to load hbmenu by default next time.
     g_nextNroPath[0] = '\0';
-
-    // Read file in one go
-    u64 bytes_read;
-    rc = fsFileRead(&fd, 0, nrobuf, g_heapSize, FsReadOption_None, &bytes_read);
-    fsFileClose(&fd);
-    
-    if (R_FAILED(rc) || bytes_read == 0)
-        fatalThrow(MAKERESULT(Module_HomebrewLoader, 4));
-
-    if (header->magic != NROHEADER_MAGIC)
-        fatalThrow(MAKERESULT(Module_HomebrewLoader, 5));
-
 
     // Copy header to elsewhere because we're going to unmap it next.
     g_nroHeader = *header;
@@ -526,6 +620,7 @@ int main(int argc, char **argv) {
     if (hosversionBefore(9,0,0))
         exit(1);
 
+    g_loaderStartTick = armGetSystemTick();
     __builtin_memcpy(g_savedTls, (u8*)armGetTls() + 0x100, 0x100);
 
     setupHbHeap();

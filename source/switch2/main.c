@@ -3,7 +3,7 @@
  * Author: ppkantorski
  * Description:
  *   nx-ovlloader: overlay NRO loader for Switch 2, built as a kaiHEN plugin
- *   (/kaihen/plugins/ovll/ovll.nso). Chainloads sdmc:/switch/.overlays/ovlmenu.ovl.
+ *   (/kaihen/plugins/nx-ovlloader/nx-ovlloader.nso). Chainloads sdmc:/switch/.overlays/ovlmenu.ovl.
  *
  *   Packaging/startup mirrors kaihen-ftpd-plugin: a plain NSO via elf2nso with
  *   no custom NPDM (ns2jb cannot use one), pluginRuntimeInitialize() plus empty
@@ -51,12 +51,17 @@ static const char CleanupStatusPath[] = "/kaihen/ovl-cleanup.txt";
 static const char HeapConfigPath[] = "/config/nx-ovlloader/heap_size.bin";
 static const char ExitFlagPath[] = "/config/nx-ovlloader/exit_flag.bin";
 static const char ReloadFlagPath[] = "/config/nx-ovlloader/reload_flag.bin";
+// Ultrahand's own flag for a restart it should not treat as a boot: it shows "Ultrahand has
+// restarted." instead of "Ultrahand has started." and skips its boot commands. The loader sets
+// it whenever it recovers on its own (an overlay that would not load, or that crashed).
+static const char UltrahandFlagsDir[] = "/config/ultrahand/flags";
+static const char ReloadingFlagPath[] = "/config/ultrahand/flags/RELOADING.flag";
 // Loader-owned newlib heap; the rest of __nx_heap_size stages overlay files.
 #define LoaderHeapBytes ((size_t)0x200000)
 #define PageSize ((size_t)0x1000)
 // The syscalls this process may make: kaiHEN starts every plugin under the migration
 // module's signed policy (0x040000000000003a), whose ACI0 kernel capabilities (in
-// /kaihen/plugins/ovll/ovll.nsp, main.npdm) allow 0x01-0x29, 0x34-0x35, 0x40-0x45
+// /kaihen/plugins/nx-ovlloader/nx-ovlloader.nsp, main.npdm) allow 0x01-0x29, 0x34-0x35, 0x40-0x45
 // and 0x51-0x52. Bit n of word n / 64. libnx code chooses its paths from these hints
 // (jitCreate, envIsSyscallHinted), and a syscall the policy forbids ends the process,
 // so overlays are told exactly these.
@@ -65,9 +70,17 @@ static const u64 PolicySyscallHints[3] = {
     UINT64_C(0x000000000006003f),   // 0x40-0x45, 0x51, 0x52
     0,
 };
-// The loader's own plugin name (/kaihen/plugins/ovll/ovll.nso), for kaiHEN's plugin actions.
-#define LoaderPluginName "ovll"
+// The loader's own plugin name (/kaihen/plugins/nx-ovlloader/nx-ovlloader.nso), for kaiHEN's
+// plugin actions. Up to 2.0.4 it was "ovll" (see retireOldLoader).
+#define LoaderPluginName "nx-ovlloader"
+#define OldLoaderPluginName "ovll"
 #define RetrySleepNs 1000000000ULL
+// An overlay that will not load (still being copied, say, and locked by the copy) is tried this
+// many more times, RetrySleepNs apart, before the loader goes back to the overlay menu.
+#define LoadRetryLimit 2u
+// A crash of the overlay menu this soon after the loader started is not recovered from: the
+// restart would only load the menu again (a damaged ovlmenu.ovl would restart forever).
+#define CrashLoopGuardNs 10000000000ULL
 #define HenPollSleepNs 100000000ULL
 
 // Boot log for bring-up: truncated at plugin start, appended afterwards.
@@ -77,19 +90,7 @@ static const char LoaderLogPath[] = "/kaihen/ovl-loader.log";
 static FsFileSystem g_logFs;
 static bool g_logFsOpen = false;
 
-static void ovlLogV(const char* fmt, va_list ap) {
-    if (!g_logFsOpen)
-        return;
-    char line[256];
-    int n = vsnprintf(line, sizeof(line) - 2, fmt, ap);
-    if (n < 0)
-        return;
-    size_t len = strlen(line);
-    if (len > sizeof(line) - 2)
-        len = sizeof(line) - 2;
-    line[len++] = '\n';
-    line[len] = '\0';
-
+static void ovlLogWrite(const char* line, size_t len) {
     FsFile f;
     Result rc = fsFsOpenFile(&g_logFs, LoaderLogPath, FsOpenMode_Write | FsOpenMode_Append, &f);
     if (R_FAILED(rc)) {
@@ -103,6 +104,37 @@ static void ovlLogV(const char* fmt, va_list ap) {
     if (R_SUCCEEDED(fsFileGetSize(&f, &size)) && size >= 0)
         fsFileWrite(&f, (u64)size, line, len, FsWriteOption_Flush);
     fsFileClose(&f);
+}
+
+static void ovlLogV(const char* fmt, va_list ap) {
+    if (!g_logFsOpen)
+        return;
+    char line[256];
+    int n = vsnprintf(line, sizeof(line) - 2, fmt, ap);
+    if (n < 0)
+        return;
+    size_t len = strlen(line);
+    if (len > sizeof(line) - 2)
+        len = sizeof(line) - 2;
+    line[len++] = '\n';
+    line[len] = '\0';
+    ovlLogWrite(line, len);
+}
+
+// A log line of two strings, without stdio: for the crash path (ovllOverlayCrashed), where the
+// thread that faulted may hold the overlay's newlib state, not the loader's.
+static void ovlLogParts(const char* a, const char* b) {
+    if (!g_logFsOpen)
+        return;
+    char line[256];
+    size_t len = 0;
+    for (const char* part = a; part; part = (part == a) ? b : NULL) {
+        while (*part && len < sizeof(line) - 2)
+            line[len++] = *part++;
+    }
+    line[len++] = '\n';
+    line[len] = '\0';
+    ovlLogWrite(line, len);
 }
 
 static void ovlLog(const char* fmt, ...) {
@@ -143,19 +175,19 @@ static bool g_pluginServiceStarted = false;
 
 // The module name header (the block at the start of the read-only segment, which the linker
 // otherwise writes from the file name), with the version in a field of its own after the name:
-// {0, length, "ovll"}, then, 4-aligned, {"NXVR", length, version}. Ultrahand and ovl-sysmodules
+// {0, length, "nx-ovlloader"}, then, 4-aligned, {"NXVR", length, version}. Ultrahand and ovl-sysmodules
 // read the loader's version there (ult::module::version). kaiHEN goes by the file name.
 typedef struct {
     u32  nameZero;
     u32  nameLength;
-    char name[8];                          // "ovll", NUL, padding to 4
+    char name[16];                         // "nx-ovlloader", NUL, padding to 4
     char versionMagic[4];                  // "NXVR"
     u32  versionLength;
     char version[sizeof(VERSION)];
 } OvllModuleHeader;
 __attribute__((section(".nx-module-name"), used, aligned(4)))
 static const OvllModuleHeader g_moduleHeader = {
-    0, sizeof("ovll") - 1, "ovll",
+    0, sizeof(LoaderPluginName) - 1, LoaderPluginName,
     {'N', 'X', 'V', 'R'}, sizeof(VERSION) - 1, VERSION,
 };
 
@@ -288,6 +320,18 @@ static bool consumeFlag(FsFileSystem* sd, const char* path) {
     fsFileClose(&file);
     fsFsDeleteFile(sd, path);
     return true;
+}
+
+// Leaves Ultrahand's RELOADING flag (see ReloadingFlagPath) for the menu that loads next.
+// Only on a recovery, never on a normal switch: costs nothing otherwise.
+static void markReloading(FsFileSystem* sd) {
+    if (R_FAILED(fsFsCreateFile(sd, ReloadingFlagPath, 0, 0))) {
+        // (Already there is fine; a missing folder is made once.)
+        fsFsCreateDirectory(sd, "/config");
+        fsFsCreateDirectory(sd, "/config/ultrahand");
+        fsFsCreateDirectory(sd, UltrahandFlagsDir);
+        fsFsCreateFile(sd, ReloadingFlagPath, 0, 0);
+    }
 }
 
 // Zero-initialised: INVALID_HANDLE is 0.
@@ -669,6 +713,44 @@ static Result restartLoader(Service* hen) {
     return rc;
 }
 
+//-----------------------------------------------------------------------------
+// An overlay that crashed
+//-----------------------------------------------------------------------------
+
+// Set while overlays run (runOverlays), for the crash path below.
+static Service* g_crashHen = NULL;
+static FsFileSystem* g_crashSd = NULL;
+static const char* g_crashPath = NULL;
+static u64 g_loaderStartTick = 0;
+// Used by entry.S: the first thread to fault runs ovllOverlayCrashed on this stack; any other
+// that faults meanwhile waits for the process to end.
+u8 g_crashStack[0x4000] __attribute__((aligned(16)));
+u32 g_crashOnce = 0;
+
+// Called from __libnx_exception_entry (entry.S) when the running overlay faults, in place of the
+// overlay's own handler, which could only end the process and leave no overlay system until
+// Ultrahand Reload. Does what Ultrahand Reload does: kaiHEN starts the loader again (and ends
+// this process), with RELOADING.flag set so Ultrahand shows "Ultrahand has restarted.". Runs
+// only on a crash, so it costs nothing otherwise. Uses no stdio or malloc: the faulting thread
+// may be the overlay's, with the overlay's newlib state in its TLS. Never returns.
+void ovllOverlayCrashed(void) {
+    const char* path = (g_crashPath && g_crashPath[0]) ? g_crashPath : "(unknown)";
+    const bool menu = strcmp(path, MenuPath) == 0;
+    const u64 uptime = armTicksToNs(armGetSystemTick() - g_loaderStartTick);
+    if (!g_crashHen || !g_crashSd || (menu && uptime < CrashLoopGuardNs)) {
+        ovlLogParts("overlay crashed, not restarting (menu crashed at start): ", path);
+        svcExitProcess();
+    }
+    ovlLogParts("overlay crashed, restarting the loader: ", path);
+    markReloading(g_crashSd);
+    HenPluginName name;
+    memset(&name, 0, sizeof(name));
+    strncpy(name.name, LoaderPluginName, sizeof(name.name) - 1);
+    henRunPluginAction(g_crashHen, &name, HenPluginAction_ForceRestart);
+    svcExitProcess();
+    __builtin_unreachable();
+}
+
 static Result unloadImage(void* opaque, const HbloaderMappedImage* image) {
     CleanPlatform* platform = (CleanPlatform*)opaque;
 
@@ -816,6 +898,45 @@ static void resizeHeap(CleanPlatform* plat, size_t want) {
     }
 }
 
+// Up to 2.0.4 this plugin was named "ovll" (/kaihen/plugins/ovll/ovll.nso). An SD card updated
+// over one of those holds both, and kaiHEN started both this boot: two loaders would each start
+// the overlay menu. The old file is renamed out of kaiHEN's way (a plugin folder without its
+// <name>.nso starts nothing), so the next boot starts only this one. This boot the old one keeps
+// the overlays when it runs (or HEN can't say it doesn't), and this one ends: true then.
+static bool retireOldLoader(Service* hen) {
+    static const char* const kOld[2][2] = {
+        { "/kaihen/plugins/ovll/ovll.nso", "/kaihen/plugins/ovll/ovll.nso.old" },
+        { "/kaihen/plugins/ovll.nso",      "/kaihen/plugins/ovll.nso.old" },   // (the older flat layout)
+    };
+    FsFileSystem sd;
+    if (R_FAILED(fsOpenSdCardFileSystem(&sd)))
+        return false;
+    bool found = false;
+    for (int i = 0; i < 2; i++) {
+        FsDirEntryType type = FsDirEntryType_Dir;
+        if (R_FAILED(fsFsGetEntryType(&sd, kOld[i][0], &type)) || type != FsDirEntryType_File)
+            continue;
+        found = true;
+        fsFsDeleteFile(&sd, kOld[i][1]);   // (one left from an earlier time)
+        const Result rc = fsFsRenameFile(&sd, kOld[i][0], kOld[i][1]);
+        ovlLog("old loader %s renamed to .old: rc=%08X", kOld[i][0], (unsigned)rc);
+    }
+    fsFsClose(&sd);
+    if (!found)
+        return false;
+
+    HenPluginName name;
+    memset(&name, 0, sizeof(name));
+    strncpy(name.name, OldLoaderPluginName, sizeof(name.name) - 1);
+    HenPluginProcess process;
+    memset(&process, 0, sizeof(process));
+    const Result rc = henGetPluginProcess(hen, &name, &process);
+    const bool oldRuns = R_FAILED(rc) || process.state != HenPluginState_Stopped;
+    ovlLog("old loader " OldLoaderPluginName ": rc=%08X state=%u, %s", (unsigned)rc, (unsigned)process.state,
+           oldRuns ? "it keeps the overlays until the next boot" : "not running");
+    return oldRuns;
+}
+
 static Result runOverlays(Service* hen) {
     CleanPlatform plat = {0};
     plat.hen = hen;
@@ -865,6 +986,10 @@ static Result runOverlays(Service* hen) {
 
     // The process as each overlay should leave it.
     takeSnapshot(&g_baseline);
+    g_crashHen = hen;
+    g_crashSd = &plat.sd;
+    g_crashPath = plat.loaded_path;
+    u32 loadRetries = 0;
     HbloaderCycle cycle = {0};
     HbloaderCyclePlatform platform = {
         &plat, mapImage, unloadImage, prepareConfig, enterImage,
@@ -877,10 +1002,24 @@ static Result runOverlays(Service* hen) {
             // and retry instead of exiting; the old reloader respawned the
             // process for this, but a plugin just waits in place.
             ovlLog("load fail: stage=%d rc=%08X path=%s", (int)ran.stage, ran.result, cycle.next_path[0] ? cycle.next_path : MenuPath);
-            // Refused (no ULTR2): skip it and load the menu instead, without the overlay's arguments
-            if (ran.result == ResultNotSwitch2Overlay && cycle.next_path[0] &&
+            // An overlay other than the menu that would not load (missing, incomplete, locked
+            // while it is still being copied, or refused for having no ULTR2 signature): try it
+            // a little longer, as a copy in progress ends, then go back to the overlay menu
+            // instead of trying it forever with nothing on screen. The menu then says
+            // "Ultrahand has restarted." (RELOADING.flag), as after Ultrahand Reload.
+            if (ran.stage == HBLOADER_CYCLE_MAP && cycle.next_path[0] &&
                 strcmp(cycle.next_path, MenuPath) != 0) {
-                ovlLog("not a Switch 2 overlay (no ULTR2 signature): %s", cycle.next_path);
+                if (ran.result != ResultNotSwitch2Overlay && loadRetries < LoadRetryLimit) {
+                    loadRetries++;
+                    svcSleepThread(RetrySleepNs);
+                    continue;
+                }
+                if (ran.result == ResultNotSwitch2Overlay) {
+                    ovlLog("not a Switch 2 overlay (no ULTR2 signature): %s", cycle.next_path);
+                }
+                ovlLog("back to the overlay menu: %s did not load", cycle.next_path);
+                loadRetries = 0;
+                markReloading(&plat.sd);
                 cycle.next_path[0] = 0;
                 cycle.next_argv[0] = 0;
                 continue;
@@ -900,6 +1039,7 @@ static Result runOverlays(Service* hen) {
             svcSleepThread(RetrySleepNs);
             continue;
         }
+        loadRetries = 0;
         ovlTrace("overlay returned: result=%u", ran.result);
         // The overlay returned and was unloaded; honor the control flags.
         if (consumeFlag(&plat.sd, ExitFlagPath)) {
@@ -939,6 +1079,9 @@ static Result runOverlays(Service* hen) {
         }
     }
 
+    g_crashHen = NULL;
+    g_crashSd = NULL;
+    g_crashPath = NULL;
     if (cycle.has_mapping) {
         unloadImage(&plat, &cycle.mapped);
     }
@@ -996,6 +1139,7 @@ void __libnx_initheap(void) {
 
 
 int main(void) {
+    g_loaderStartTick = armGetSystemTick();
     // Under migration's policy (plugins' policy today) the main thread, which runs the overlays,
     // starts at 58 (0x3A). Under a policy with more cores (bsdsocket's, should HEN ever run its
     // plugins under it) it would start at that policy's main priority (53). Keep 0x3A either way,
@@ -1035,7 +1179,7 @@ int main(void) {
         g_logFsOpen = true;
         fsFsDeleteFile(&g_logFs, LoaderLogPath);
     }
-    ovlLog("ovll " VERSION " start");
+    ovlLog("nx-ovlloader " VERSION " start");
     {
         u64 coreMask = 0, programId = 0;
         s32 nowPriority = 0;
@@ -1085,7 +1229,7 @@ int main(void) {
     }
     ovlLog("hen session: attempts=%u firstRc=%08X proto=%u", henAttempts, (unsigned)firstHenRc, (unsigned)status.protocol_version);
 
-    rc = runOverlays(&hen);
+    rc = retireOldLoader(&hen) ? 0 : runOverlays(&hen);
     ovlLog("exit: rc=%08X", (unsigned)rc);
     serviceClose(&hen);
     if (g_pluginServiceStarted) {
