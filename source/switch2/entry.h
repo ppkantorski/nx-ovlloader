@@ -36,4 +36,7 @@ uint32_t hbloaderSwitch2Enter(const HbloaderConfigEntry *entries,
                               uint64_t entry,
                               void *stack_top);
 
+/* Runs entry on another stack, on this same thread, and returns what it returns. */
+int ovllRunOnStack(int (*entry)(void), void *stack_top);
+
 #endif

@@ -68,6 +68,23 @@ hbloaderSwitch2Enter:
     ret
 .size hbloaderSwitch2Enter, . - hbloaderSwitch2Enter
 
+.section .text.ovllRunOnStack, "ax", %progbits
+.align 2
+.global ovllRunOnStack
+.type ovllRunOnStack, %function
+ovllRunOnStack:
+    stp x29, x30, [sp, #-32]!
+    str x19, [sp, #16]
+    mov x29, sp
+    mov x19, sp
+    mov sp, x1
+    blr x0
+    mov sp, x19
+    ldr x19, [sp, #16]
+    ldp x29, x30, [sp], #32
+    ret
+.size ovllRunOnStack, . - ovllRunOnStack
+
 .section .text.__libnx_exception_entry, "ax", %progbits
 .align 2
 .global __libnx_exception_entry

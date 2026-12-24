@@ -41,6 +41,7 @@
 #include "cycle.h"
 #include "entry.h"
 #include "leak_check.h"
+#include "plugin_cores.h"
 #include <kaihen.h>
 #include <kaihen/plugin.h>
 
@@ -61,13 +62,13 @@ static const char ReloadingFlagPath[] = "/config/ultrahand/flags/RELOADING.flag"
 // Loader-owned newlib heap; the rest of __nx_heap_size stages overlay files.
 #define LoaderHeapBytes ((size_t)0x200000)
 #define PageSize ((size_t)0x1000)
-// The syscalls this process may make: kaiHEN starts every plugin under the migration
-// module's signed policy (0x040000000000003a), whose ACI0 kernel capabilities (in
-// /kaihen/plugins/nx-ovlloader/nx-ovlloader.nsp, main.npdm) allow 0x01-0x29, 0x34-0x35, 0x40-0x45
-// and 0x51-0x52. Bit n of word n / 64. libnx code chooses its paths from these hints
-// (jitCreate, envIsSyscallHinted), and a syscall the policy forbids ends the process,
-// so overlays are told exactly these.
-static const u64 PolicySyscallHints[3] = {
+// The syscalls this process may make, by the signed policy kaiHEN started it under: bsdsocket's
+// (0x0400000000000012, cores 0-7) with "multicore": true in toolbox.json, else migration's
+// (0x040000000000003a). Bit n of word n / 64. libnx code chooses its paths from these hints
+// (jitCreate, envIsSyscallHinted), and a syscall the policy forbids ends the process, so overlays
+// are told exactly these: readPolicySyscalls takes them from the policy itself, in the package
+// HEN made to start this process. Until then, and if it can't be read, they are migration's.
+static u64 g_syscallHints[3] = {
     UINT64_C(0x003003fffffffffe),   // 0x01-0x29, 0x34, 0x35
     UINT64_C(0x000000000006003f),   // 0x40-0x45, 0x51, 0x52
     0,
@@ -309,17 +310,21 @@ static bool isValidHeapSize(u64 size) {
 }
 
 // heap_size.bin on Switch 2 is the loader's whole heap (Ultrahand's slider:
-// 32-44 MiB), not Switch 1's overlay heap. The loader keeps 2 MiB, the overlay
+// 32-64 MiB), not Switch 1's overlay heap. The loader keeps 2 MiB, the overlay
 // file ~2 MiB and Ultrahand's 1080p display buffers ~16.6 MiB of it, so below
 // 32 MiB Ultrahand has 8 MiB or less left (no full colour, little room for a
-// 1080p wallpaper). It comes out of the System pool, as on Switch 1, so the top
-// is kept to 44 MiB. Returns 0 for a value to ignore (a Switch 1 size such as
+// 1080p wallpaper). It comes out of the System pool, as on Switch 1. Switch 2 has
+// over 160 MiB of that free with a 32 MiB heap, so the default is 48 MiB (room for
+// a full-screen 1080p overlay drawn in RGBA8888) and up to 64 MiB can be chosen;
+// growing always leaves HeapSystemReserve to the system (heapSizeThatFits).
+// Returns 0 for a value to ignore (a Switch 1 size such as
 // 4-10 MiB, an older 26-30 MiB setting, or one that is not a heap size): the
-// heap then stays at the 32 MiB it starts with.
+// heap then stays at the 48 MiB it starts with.
 #define HeapStepBytes    ((size_t)0x200000)
 #define HeapMinBytes     ((size_t)0x2000000)   // 32 MiB
-#define HeapDefaultBytes ((size_t)0x2000000)   // 32 MiB
-#define HeapMaxBytes     ((size_t)0x2C00000)   // 44 MiB
+#define HeapDefaultBytes ((size_t)0x3000000)   // 48 MiB
+#define HeapMaxBytes     ((size_t)0x4000000)   // 64 MiB
+#define HeapSystemReserve ((u64)0x1000000)     // 16 MiB (Ultrahand's slider leaves as much)
 static size_t configuredHeapSize(u64 value) {
     if (!isValidHeapSize(value) || value < HeapMinBytes) {
         return 0;
@@ -704,9 +709,9 @@ static NroThreads handleNroThreads(void) {
                 // A thread handle is signaled once the thread has ended.
                 s32 index = -1;
                 if (R_FAILED(svcWaitSynchronization(&index, &vars.handle, 1, 0))) {
-                    // Still running. It cannot be paused here: the policy does not
-                    // allow svcSetThreadActivity or svcGetThreadContext3 (see
-                    // PolicySyscallHints), so the loader restarts (unloadImage).
+                    // Still running. It cannot be paused here: migration's policy
+                    // does not allow svcSetThreadActivity or svcGetThreadContext3 (see
+                    // g_syscallHints), so the loader restarts (unloadImage).
                     threads.running++;
                     continue;
                 }
@@ -867,9 +872,9 @@ static Result prepareConfig(void* opaque, HbloaderConfigInput* out) {
     out->debug_socket = -1;
     out->heap_address = (u64)(platform->staging + platform->occupied);
     out->heap_size = platform->capacity - platform->occupied;
-    out->syscall_hints[0] = PolicySyscallHints[0];
-    out->syscall_hints[1] = PolicySyscallHints[1];
-    out->syscall_hints[2] = PolicySyscallHints[2];
+    out->syscall_hints[0] = g_syscallHints[0];
+    out->syscall_hints[1] = g_syscallHints[1];
+    out->syscall_hints[2] = g_syscallHints[2];
     out->hos_version = MAKEHOSVERSION(20, 0, 0);
     out->random_seed[0] = randomGet64();
     out->random_seed[1] = randomGet64();
@@ -893,14 +898,32 @@ static Result enterImage(void* context, u64 entry, const HbloaderConfigEntry* en
     return 0;
 }
 
+extern size_t __nx_heap_size;   // (defined with the plugin setup below)
+// A larger size less what would take the system's free memory below HeapSystemReserve
+// (never below the current size). The process's total is what it uses plus what is free.
+static size_t heapSizeThatFits(size_t want) {
+    u64 total = 0, used = 0;
+    if (want <= g_heap_size ||
+        R_FAILED(svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) ||
+        R_FAILED(svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0))) {
+        return want;
+    }
+    const u64 free_now = total > used ? total - used : 0;
+    const u64 room = free_now > HeapSystemReserve ? free_now - HeapSystemReserve : 0;
+    if (want - g_heap_size <= room) {
+        return want;
+    }
+    return g_heap_size + (size_t)(room - room % HeapStepBytes);
+}
+
 // Sets the loader's heap to the configured size while no overlay is mapped:
 // the staging area past the loader's own 2 MiB is then unused, and newlib's
 // heap (the first 2 MiB) does not move, since the heap always starts at the
 // heap region. A size the memory limit refuses is stepped down by 2 MiB toward
 // the current one; a refused shrink keeps the current size. The baseline is
 // taken again, since the heap is part of the memory map it records.
-extern size_t __nx_heap_size;   // (defined with the plugin setup below)
 static void resizeHeap(CleanPlatform* plat, size_t want) {
+    want = heapSizeThatFits(want);
     if (!want || want == g_heap_size) {
         return;
     }
@@ -1139,12 +1162,12 @@ extern char* fake_heap_end;
 void __libnx_initheap(void) {
     // Newlib/malloc lives in the first LoaderHeapBytes; overlay files stage
     // in the rest, like ounce-hbloader's LoaderHeapBytes reservation.
-    // Starts at the default 32 MiB (Ultrahand's 1080p display buffers alone take
+    // Starts at the default 48 MiB (Ultrahand's 1080p display buffers alone take
     // 16.6 MB). A size the process's memory limit refuses only fails the call, so
     // it steps down, to 16 MiB at worst. heap_size.bin, read once the SD card is
     // open, then sets the size Ultrahand chose.
-    // (The steps below 32 MiB are only for a system that refuses 32; no setting asks for them.)
-    static const size_t kHeapSizes[] = { HeapDefaultBytes, 0x1C00000, 0x1A00000, 0x1800000, 0x1000000 };   // 32, 28, 26, 24, 16 MiB
+    // (The steps below 32 MiB are only for a system that refuses more; no setting asks for them.)
+    static const size_t kHeapSizes[] = { HeapDefaultBytes, 0x2800000, HeapMinBytes, 0x1C00000, 0x1A00000, 0x1800000, 0x1000000 };   // 48, 40, 32, 28, 26, 24, 16 MiB
     void* base = NULL;
     for (size_t i = 0; i < sizeof(kHeapSizes) / sizeof(kHeapSizes[0]); i++) {
         const size_t size = kHeapSizes[i];
@@ -1165,11 +1188,94 @@ void __libnx_initheap(void) {
 }
 
 
-int main(void) {
+// Reads the system calls the policy allows into g_syscallHints: the kernel capabilities (ACI0) of
+// main.npdm in the package HEN writes (common/policy_package.cpp in kaiHEN) just before it starts
+// this process. False, with the hints unchanged, unless it is all there and is for this program.
+static bool readPolicySyscalls(void) {
+    static u8 npdm[0x2000];   // kaiHEN's own limit (SignedPolicy::Capacity)
+    u64 programId = 0;
+    if (R_FAILED(svcGetInfo(&programId, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)))
+        return false;
+    FsFileSystem sd;
+    if (R_FAILED(fsOpenSdCardFileSystem(&sd)))
+        return false;
+    FsFile file;
+    static const char path[FS_MAX_PATH] = "/kaihen/plugins/" LoaderPluginName "/" LoaderPluginName ".nsp";
+    if (R_FAILED(fsFsOpenFile(&sd, path, FsOpenMode_Read, &file))) {
+        fsFsClose(&sd);
+        return false;
+    }
+    // PFS0: a 16-byte header, 24 bytes for each file (offset, size, name offset), the names
+    u8 head[0x100];
+    u64 read = 0, npdmSize = 0;
+    if (R_SUCCEEDED(fsFileRead(&file, 0, head, sizeof(head), FsReadOption_None, &read)) &&
+        read == sizeof(head) && memcmp(head, "PFS0", 4) == 0) {
+        u32 count, namesSize;
+        memcpy(&count, head + 4, 4);
+        memcpy(&namesSize, head + 8, 4);
+        const u64 names = 16 + (u64)count * 24;
+        if (count <= 4 && namesSize <= sizeof(head) - names) {
+            for (u32 i = 0; i < count; i++) {
+                u64 offset, size;
+                u32 name;
+                memcpy(&offset, head + 16 + i * 24, 8);
+                memcpy(&size, head + 24 + i * 24, 8);
+                memcpy(&name, head + 32 + i * 24, 4);
+                if (name >= namesSize || namesSize - name < sizeof("main.npdm") ||
+                    memcmp(head + names + name, "main.npdm", sizeof("main.npdm")) != 0)
+                    continue;
+                if (size >= 0x80 && size <= sizeof(npdm) &&
+                    R_SUCCEEDED(fsFileRead(&file, (s64)(names + namesSize + offset), npdm, size,
+                                           FsReadOption_None, &read)) && read == size)
+                    npdmSize = size;
+                break;
+            }
+        }
+    }
+    fsFileClose(&file);
+    fsFsClose(&sd);
+    if (!npdmSize || memcmp(npdm, "META", 4) != 0)
+        return false;
+
+    u32 aci, aciSize, caps, capsSize;
+    memcpy(&aci, npdm + 0x70, 4);
+    memcpy(&aciSize, npdm + 0x74, 4);
+    if (aciSize < 0x40 || (u64)aci + aciSize > npdmSize || memcmp(npdm + aci, "ACI0", 4) != 0)
+        return false;
+    u64 programMin, programMax;   // the program IDs it is for
+    memcpy(&programMin, npdm + aci + 0x08, 8);
+    memcpy(&programMax, npdm + aci + 0x10, 8);
+    memcpy(&caps, npdm + aci + 0x30, 4);
+    memcpy(&capsSize, npdm + aci + 0x34, 4);
+    if (programId < programMin || programId > programMax || (u64)caps + capsSize > aciSize)
+        return false;
+
+    // Each capability is a word; its type is how many low bits are set. Syscalls (4): 24 of them
+    // from bit 5, for the group in the top 3 bits.
+    u64 hints[3] = {0};
+    for (u32 at = 0; at + 4 <= capsSize; at += 4) {
+        u32 word;
+        memcpy(&word, npdm + aci + caps + at, 4);
+        if ((word & 0x1F) != 0xF)
+            continue;
+        for (u32 bit = 0; bit < 24; bit++) {
+            const u32 id = (word >> 29) * 24 + bit;
+            if ((word >> (5 + bit)) & 1)
+                hints[id / 64] |= UINT64_C(1) << (id % 64);
+        }
+    }
+    // (svcSetHeapSize, svcSendSyncRequest: this process has used both, so a policy without them
+    // was not read right)
+    if (!(hints[0] & (UINT64_C(1) << 0x01)) || !(hints[0] & (UINT64_C(1) << 0x21)))
+        return false;
+    memcpy(g_syscallHints, hints, sizeof(g_syscallHints));
+    return true;
+}
+
+static int loaderMain(void) {
     g_loaderStartTick = armGetSystemTick();
-    // Under migration's policy (plugins' policy today) the main thread, which runs the overlays,
-    // starts at 58 (0x3A). Under a policy with more cores (bsdsocket's, should HEN ever run its
-    // plugins under it) it would start at that policy's main priority (53). Keep 0x3A either way,
+    // Under migration's policy the main thread, which runs the overlays, starts at 58 (0x3A);
+    // under bsdsocket's (a multi-core plugin) at that policy's main priority. Keep 0x3A either way,
     // so the overlay's order against HEN's and Tesla's 0x2C threads stays exactly as it is.
     s32 startPriority = 0;
     if (R_SUCCEEDED(svcGetThreadPriority(&startPriority, CUR_THREAD_HANDLE)) && startPriority != 0x3A) {
@@ -1209,6 +1315,16 @@ int main(void) {
     }
 #endif
     ovlLog("nx-ovlloader " VERSION " start");
+    const bool policyRead = readPolicySyscalls();
+    ovlLog("system calls %s: %016llX %016llX %016llX", policyRead ? "read" : "not read, migration's",
+           (unsigned long long)g_syscallHints[0], (unsigned long long)g_syscallHints[1],
+           (unsigned long long)g_syscallHints[2]);
+    (void)policyRead;
+    // The overlays run on this thread: on the system's cores (6 and 7) where the policy allows them,
+    // never the game's. (Migration's allows no real core: left where it is.)
+    if ((g_syscallHints[0] >> 0x0F) & 1) {
+        pluginLeaveGameCores();
+    }
     {
         u64 coreMask = 0, programId = 0;
         s32 nowPriority = 0;
@@ -1277,4 +1393,13 @@ int main(void) {
     fsExit();
     pluginRuntimeExit();
     return R_FAILED(rc) ? 1 : 0;
+}
+
+// A multi-core plugin's main thread has an 8 KiB stack (bsdsocket's). The loader moves to its own
+// and stays on this thread (not kaiHEN's pluginRunWithStack, which makes another): the overlays run
+// on it, and are given it as their main thread.
+static u8 g_loaderStack[0x10000] __attribute__((aligned(16)));
+
+int main(void) {
+    return ovllRunOnStack(loaderMain, g_loaderStack + sizeof(g_loaderStack));
 }

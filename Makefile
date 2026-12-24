@@ -110,6 +110,13 @@ LDFLAGS		:=	-specs=$(LIBNX)/switch.specs -g $(ARCH) -Wl,-Map,$(BUILD)/$(TARGET).
 # libounce without mimalloc (see <kaihen/plugin.h>)
 LIBS		:=	-lkaihen_plugin -lounce_core
 LIBDIRS		:=	-L$(PORTLIBS_SWITCH2)/lib -L$(LIBNX)/lib
+# libkaihen from the kaiHEN tree beside this project once it is built, else the devkit's. A
+# multi-core plugin needs the one of a kaiHEN with multi-core plugins (kaihen-pr84-multicore).
+KAIHEN_LIB	?=	$(abspath $(CURDIR)/../kaihen-pr84-multicore/libkaihen)
+ifneq ($(wildcard $(KAIHEN_LIB)/build/libkaihen_plugin.a),)
+CFLAGS		:=	-I$(KAIHEN_LIB)/include $(CFLAGS)
+LIBDIRS		:=	-L$(KAIHEN_LIB)/build $(LIBDIRS)
+endif
 
 CFILES		:=	$(wildcard $(SOURCES)/*.c)
 SFILES		:=	$(wildcard $(SOURCES)/*.s) $(wildcard $(SOURCES)/*.S)
@@ -125,6 +132,7 @@ all: $(TARGET).nso reload
 	@rm -rf out/
 	@mkdir -p out/kaihen/plugins/$(TARGET) out/switch/Ultrahand-Reload
 	@cp $(TARGET).nso out/kaihen/plugins/$(TARGET)/$(TARGET).nso
+	@cp toolbox-ounce.json out/kaihen/plugins/$(TARGET)/toolbox.json
 	@cp reload/Ultrahand-Reload.nro out/switch/Ultrahand-Reload/Ultrahand-Reload.nro
 	@echo "built ... out/ (Switch 2)"
 

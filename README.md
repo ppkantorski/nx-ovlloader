@@ -34,7 +34,7 @@ On Switch 2, nx-ovlloader runs as a [kaiHEN](https://github.com/ouncebrew/kaihen
 
 - **Install:** copy the contents of `out/` to the SD card: `kaihen/plugins/ovll/ovll.nso` (the loader) and `switch/Ultrahand-Reload/Ultrahand-Reload.nro`.
 - **Ultrahand Reload:** starts the loader from the homebrew menu, or restarts it if it is running, through kaiHEN's plugin actions. The result is written to `/kaihen/ovl-reload.log`.
-- **Heap:** `/config/nx-ovlloader/heap_size.bin` is the loader's whole heap: 26 to 44 MB, 32 MB by default, set with Ultrahand's Overlay Memory slider. It is shared by the loader (2 MB), the overlay file and the 1080p display buffers (about 16.6 MB). The loader resizes it in place between overlays, without a restart. Values below 26 MB (such as Switch 1's 4 to 10 MB) are ignored, and values above 44 MB are capped.
+- **Heap:** `/config/nx-ovlloader/heap_size.bin` is the loader's whole heap: 32 to 64 MB, 48 MB by default, set with Ultrahand's Overlay Memory slider. It is shared by the loader (2 MB), the overlay file and the 1080p display buffers (about 16.6 MB). The loader resizes it in place between overlays, without a restart. Values below 32 MB (such as Switch 1's 4 to 10 MB) are ignored, and values above 64 MB are capped. A larger heap always leaves the system 16 MB free.
 - **Overlay cleanup:** if an overlay exits and leaves threads running, the loader writes the reason to `/kaihen/ovl-cleanup.txt` and has kaiHEN restart it, so the overlay system comes back on its own.
 - **Logs:** `/kaihen/ovl-loader.log` (start-up, heap changes and failures).
 - **Flags:** `exit_flag.bin` and `reload_flag.bin` in `/config/nx-ovlloader/` work as on Switch 1.
