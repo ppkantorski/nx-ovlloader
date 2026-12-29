@@ -13,8 +13,7 @@
 #   Switch 1: atmosphere/contents/420000000007E51A/exefs.nsp, toolbox.json, flags/boot2.flag
 #             atmosphere/contents/420000000007E51B/exefs.nsp      (nx-ovlreloader)
 #             switch/Ultrahand-Reload/Ultrahand-Reload.nro
-#   Switch 2: kaihen/plugins/nx-ovlloader/nx-ovlloader.nso         (kaiHEN starts it at boot;
-#             an old kaihen/plugins/ovll/ovll.nso, up to 2.0.4, is renamed .old by it)
+#   Switch 2: kaihen/plugins/nx-ovlloader/nx-ovlloader.nso         (kaiHEN starts it at boot)
 #             switch/Ultrahand-Reload/Ultrahand-Reload.nro         ((re)starts it from hbmenu)
 #
 # Sources: source/ (Switch 1, as upstream nx-hbloader's layout) and source/switch2/ (the kaiHEN
@@ -325,13 +324,13 @@ clean:
 	@echo clean ...
 # (nx-ovlreloader's folders directly: its own make clean would need that console's devkit)
 ifeq ($(CLEAN_NX),1)
-	@rm -rf build $(TARGET).nsp $(TARGET).npdm $(TARGET).elf nx-ovlloader.zip ovll-nx.zip
+	@rm -rf build $(TARGET).nsp $(TARGET).npdm $(TARGET).elf nx-ovlloader.zip
 	@rm -rf $(RELOADER_DIR)/build $(RELOADER_DIR)/build_nro
 endif
 ifeq ($(CLEAN_OUNCE),1)
-	@rm -rf build_switch2 nx-ovlloader-ounce.zip ovll-ounce.zip
+	@rm -rf build_switch2 nx-ovlloader-ounce.zip
 	@rm -rf $(RELOADER_DIR)/build_switch2
 endif
 	@rm -rf $(RELOADER_DIR)/out
-	@rm -rf out/ nx-ovlloader.nso ovll.nso
+	@rm -rf out/ nx-ovlloader.nso
 endif

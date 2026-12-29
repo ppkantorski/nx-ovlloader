@@ -74,9 +74,8 @@ static u64 g_syscallHints[3] = {
     0,
 };
 // The loader's own plugin name (/kaihen/plugins/nx-ovlloader/nx-ovlloader.nso), for kaiHEN's
-// plugin actions. Up to 2.0.4 it was "ovll" (see retireOldLoader).
+// plugin actions
 #define LoaderPluginName "nx-ovlloader"
-#define OldLoaderPluginName "ovll"
 #define RetrySleepNs 1000000000ULL
 // An overlay that will not load (still being copied, say, and locked by the copy) is tried this
 // many more times, RetrySleepNs apart, before the loader goes back to the overlay menu.
@@ -949,45 +948,6 @@ static void resizeHeap(CleanPlatform* plat, size_t want) {
     }
 }
 
-// Up to 2.0.4 this plugin was named "ovll" (/kaihen/plugins/ovll/ovll.nso). An SD card updated
-// over one of those holds both, and kaiHEN started both this boot: two loaders would each start
-// the overlay menu. The old file is renamed out of kaiHEN's way (a plugin folder without its
-// <name>.nso starts nothing), so the next boot starts only this one. This boot the old one keeps
-// the overlays when it runs (or HEN can't say it doesn't), and this one ends: true then.
-static bool retireOldLoader(Service* hen) {
-    static const char* const kOld[2][2] = {
-        { "/kaihen/plugins/ovll/ovll.nso", "/kaihen/plugins/ovll/ovll.nso.old" },
-        { "/kaihen/plugins/ovll.nso",      "/kaihen/plugins/ovll.nso.old" },   // (the older flat layout)
-    };
-    FsFileSystem sd;
-    if (R_FAILED(fsOpenSdCardFileSystem(&sd)))
-        return false;
-    bool found = false;
-    for (int i = 0; i < 2; i++) {
-        FsDirEntryType type = FsDirEntryType_Dir;
-        if (R_FAILED(fsFsGetEntryType(&sd, kOld[i][0], &type)) || type != FsDirEntryType_File)
-            continue;
-        found = true;
-        fsFsDeleteFile(&sd, kOld[i][1]);   // (one left from an earlier time)
-        const Result rc = fsFsRenameFile(&sd, kOld[i][0], kOld[i][1]);
-        ovlLog("old loader %s renamed to .old: rc=%08X", kOld[i][0], (unsigned)rc);
-    }
-    fsFsClose(&sd);
-    if (!found)
-        return false;
-
-    HenPluginName name;
-    memset(&name, 0, sizeof(name));
-    strncpy(name.name, OldLoaderPluginName, sizeof(name.name) - 1);
-    HenPluginProcess process;
-    memset(&process, 0, sizeof(process));
-    const Result rc = henGetPluginProcess(hen, &name, &process);
-    const bool oldRuns = R_FAILED(rc) || process.state != HenPluginState_Stopped;
-    ovlLog("old loader " OldLoaderPluginName ": rc=%08X state=%u, %s", (unsigned)rc, (unsigned)process.state,
-           oldRuns ? "it keeps the overlays until the next boot" : "not running");
-    return oldRuns;
-}
-
 static Result runOverlays(Service* hen) {
     CleanPlatform plat = {0};
     plat.hen = hen;
@@ -1381,7 +1341,7 @@ static int loaderMain(void) {
     }
     ovlLog("hen session: attempts=%u firstRc=%08X proto=%u", henAttempts, (unsigned)firstHenRc, (unsigned)status.protocol_version);
 
-    rc = retireOldLoader(&hen) ? 0 : runOverlays(&hen);
+    rc = runOverlays(&hen);
     ovlLog("exit: rc=%08X", (unsigned)rc);
     serviceClose(&hen);
     if (g_pluginServiceStarted) {
