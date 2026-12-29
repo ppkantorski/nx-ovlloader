@@ -13,3 +13,4 @@ build/
 *.nacp
 *.map
 build_switch2/
+.DS_Store
