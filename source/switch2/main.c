@@ -63,8 +63,8 @@ static const char ReloadingFlagPath[] = "/config/ultrahand/flags/RELOADING.flag"
 #define LoaderHeapBytes ((size_t)0x200000)
 #define PageSize ((size_t)0x1000)
 // The syscalls this process may make, by the signed policy kaiHEN started it under: bsdsocket's
-// (0x0400000000000012, cores 0-7) with "multicore": true in toolbox.json, else migration's
-// (0x040000000000003a). Bit n of word n / 64. libnx code chooses its paths from these hints
+// (0x0400000000000012, cores 0-7), or migration's (0x040000000000003a) when kaiHEN's LayeredFS
+// is off. Bit n of word n / 64. libnx code chooses its paths from these hints
 // (jitCreate, envIsSyscallHinted), and a syscall the policy forbids ends the process, so overlays
 // are told exactly these: readPolicySyscalls takes them from the policy itself, in the package
 // HEN made to start this process. Until then, and if it can't be read, they are migration's.
@@ -200,7 +200,7 @@ typedef struct {
     char name[16];                         // "nx-ovlloader", NUL, padding to 4
     char versionMagic[4];                  // "NXVR"
     u32  versionLength;
-    char version[sizeof(MODULE_VERSION)];   // "2.0.4": no "v", as sys-tune and sys-haze
+    char version[sizeof(MODULE_VERSION)];   // "2.1.0": no "v", as sys-tune and sys-haze
 } OvllModuleHeader;
 __attribute__((section(".nx-module-name"), used, aligned(4)))
 static const OvllModuleHeader g_moduleHeader = {
@@ -776,7 +776,8 @@ void ovllOverlayCrashed(void) {
     HenPluginName name;
     memset(&name, 0, sizeof(name));
     strncpy(name.name, LoaderPluginName, sizeof(name.name) - 1);
-    henRunPluginAction(g_crashHen, &name, HenPluginAction_ForceRestart);
+    if (R_FAILED(henRunPluginAction(g_crashHen, &name, HenPluginAction_ForceRestart)))
+        fsFsDeleteFile(g_crashSd, ReloadingFlagPath);   // (or the next boot would take itself for a restart)
     svcExitProcess();
     __builtin_unreachable();
 }
@@ -1077,6 +1078,10 @@ static Result runOverlays(Service* hen) {
             if (consumeFlag(&plat.sd, ExitFlagPath)) {
                 ovlLog("exit flag (on load fail)");
                 break;
+            }
+            // The last overlay could not be unloaded, so nothing else can load: a fresh process
+            if (ran.stage == HBLOADER_CYCLE_UNLOAD && R_SUCCEEDED(restartLoader(plat.hen))) {
+                svcExitProcess();
             }
             u64 cur = 0;
             if (readU64File(&plat.sd, HeapConfigPath, &cur) && isValidHeapSize(cur)) {

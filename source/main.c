@@ -104,7 +104,7 @@ void __libnx_initheap(void) {
 // Fast inline heap size validator
 static inline bool isValidHeapSize(u64 size) {
     constexpr u64 twoMB = 0x200000;
-    return size != twoMB && size % twoMB == 0;
+    return size != 0 && size != twoMB && size % twoMB == 0;
 }
 
 void __appInit(void) {
@@ -150,11 +150,13 @@ void __appInit(void) {
         // Default values if no valid config found
         if (g_appletHeapSize == 0) {
             if (hosversionAtLeast(23, 0, 0)) {
-                g_appletHeapSize = 0x600000;  // 6MB for HOS 23.0.0+
+                g_appletHeapSize = 0xA00000;  // 10MB for HOS 23.0.0+
             } else if (hosversionAtLeast(21, 0, 0)) {
                 g_appletHeapSize = 0x400000;  // 4MB for HOS 21.0.0+
             } else if (hosversionAtLeast(20, 0, 0)) {
                 g_appletHeapSize = 0x600000;  // 6MB for HOS 20.0.0+
+            } else if (hosversionAtLeast(19, 0, 0)) {
+                g_appletHeapSize = 0xA00000;  // 10MB for HOS 19.0.0+
             } else {
                 g_appletHeapSize = 0x600000;  // 6MB for older versions
             }
@@ -249,7 +251,6 @@ void ovllOverlayCrashed(void) {
     if (g_runningMenu && armTicksToNs(armGetSystemTick() - g_loaderStartTick) < CRASH_LOOP_GUARD_NS)
         svcExitProcess();
 
-    markReloading();
     if (R_SUCCEEDED(smInitialize())) {
         if (R_SUCCEEDED(pmshellInitialize())) {
             NcmProgramLocation programLocation = {
@@ -257,7 +258,10 @@ void ovllOverlayCrashed(void) {
                 .storageID = NcmStorageId_None,
             };
             u64 pid = 0;
-            pmshellLaunchProgram(0, &programLocation, &pid);
+            // (The flag only once the restart is on its way: left behind, the next boot would take
+            // itself for a restart. nx-ovlreloader waits for this process to end.)
+            if (R_SUCCEEDED(pmshellLaunchProgram(0, &programLocation, &pid)))
+                markReloading();
             pmshellExit();
         }
         smExit();
@@ -269,15 +273,23 @@ void ovllOverlayCrashed(void) {
 static void*  g_heapAddr;
 static size_t g_heapSize;
 
+// A size the system can't give is stepped down (to 10 MB at once, then by 2 MB, 4 MB at least)
+// instead of ending in a fatal error at every boot. g_appletHeapSize stays the size asked for, as
+// checkHeapSizeChange compares heap_size.bin with it; overlays see the real one (EntryType_OverrideHeap).
 static void setupHbHeap(void) {
     void* addr = NULL;
-    Result rc = svcSetHeapSize(&addr, g_appletHeapSize);
+    size_t size = g_appletHeapSize;
+    Result rc = svcSetHeapSize(&addr, size);
+    while (R_FAILED(rc) && size > 0x400000) {
+        size = size > 0xA00000 ? 0xA00000 : size - 0x200000;
+        rc = svcSetHeapSize(&addr, size);
+    }
     
     if (R_FAILED(rc) || addr==NULL)
         fatalThrow(MAKERESULT(Module_HomebrewLoader, 9));
     
     g_heapAddr = addr;
-    g_heapSize = g_appletHeapSize;
+    g_heapSize = size;
 }
 
 static Handle g_procHandle;
@@ -487,6 +499,10 @@ void loadNro(void) {
                 badImage = 5;
             else if (header->size > bytes_read)
                 badImage = 4;
+            else if ((u64)header->size + header->bss_size >= g_heapSize) {
+                badImage = 9;                       // too large for this heap:
+                loadRetries = LOAD_RETRY_LIMIT;     // trying again won't help
+            }
         }
 
         if (R_SUCCEEDED(rc) && !badImage)

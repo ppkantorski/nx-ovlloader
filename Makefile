@@ -4,8 +4,8 @@
 #   make / make nx      Switch 1: the Atmosphere sysmodule (ovll.nsp, from ovll.json) and
 #                       nx-ovlreloader (external/nx-ovlreloader), laid out in out/
 #   make ounce          Switch 2: the kaiHEN plugin (nx-ovlloader.nso, libounce) and Ultrahand
-#                       Reload (reload/), laid out in out/
-#   make dist           out/ zipped as ovll-nx.zip (make ounce dist: nx-ovlloader-ounce.zip)
+#                       Reload (external/nx-ovlreloader), laid out in out/
+#   make dist           out/ zipped as nx-ovlloader.zip (make ounce dist: nx-ovlloader-ounce.zip)
 #   make sdout          the same as make dist
 #   make clean          both consoles (make nx clean / make ounce clean: just that one)
 #
@@ -81,8 +81,13 @@ MAKEFLAGS += -j$(strip $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>
 endif
 endif
 
-DIST_ZIP	:=	$(TARGET)-$(if $(filter 1,$(SWITCH2)),ounce,nx).zip
+# (The release files' names: Ultrahand's sdout.py downloads the latest ones by them)
+DIST_ZIP	:=	nx-ovlloader$(if $(filter 1,$(SWITCH2)),-ounce).zip
+# nx-ovlreloader (a submodule): its sysmodule and Ultrahand Reload on Switch 1, Ultrahand Reload
+# on Switch 2
 RELOADER_DIR	:=	external/nx-ovlreloader
+RELOADER_CHECK	=	[ -f $(RELOADER_DIR)/source/switch2/main.c ] || \
+	{ echo "$(RELOADER_DIR) is missing or older than 1.1.0: run git submodule update --init"; exit 1; }
 
 ifeq ($(SWITCH2),1)
 #---------------------------------------------------------------------------------
@@ -126,18 +131,18 @@ OFILES		:=	$(patsubst $(SOURCES)/%.c,$(BUILD)/%.o,$(CFILES)) \
 
 export LD	:=	$(CC)
 
-.PHONY: all reload
+.PHONY: all reloader
 
-all: $(TARGET).nso reload
+all: $(TARGET).nso reloader
 	@rm -rf out/
 	@mkdir -p out/kaihen/plugins/$(TARGET) out/switch/Ultrahand-Reload
 	@cp $(TARGET).nso out/kaihen/plugins/$(TARGET)/$(TARGET).nso
-	@cp toolbox-ounce.json out/kaihen/plugins/$(TARGET)/toolbox.json
-	@cp reload/Ultrahand-Reload.nro out/switch/Ultrahand-Reload/Ultrahand-Reload.nro
+	@cp $(RELOADER_DIR)/out/switch/Ultrahand-Reload/Ultrahand-Reload.nro out/switch/Ultrahand-Reload/
 	@echo "built ... out/ (Switch 2)"
 
-reload:
-	@$(MAKE) --no-print-directory -C reload
+reloader:
+	@$(RELOADER_CHECK)
+	@$(MAKE) --no-print-directory -C $(RELOADER_DIR) ounce
 
 $(BUILD):
 	@mkdir -p $@
@@ -263,7 +268,8 @@ $(BUILD):
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
 reloader:
-	@$(MAKE) --no-print-directory -C $(RELOADER_DIR) all
+	@$(RELOADER_CHECK)
+	@$(MAKE) --no-print-directory -C $(RELOADER_DIR) nx
 
 #---------------------------------------------------------------------------------
 else
@@ -312,23 +318,20 @@ dist: all
 
 sdout: dist
 
-# (each console's helper is cleaned only where its devkit is installed)
 CLEAN_NX	:=	$(if $(or $(filter-out 1,$(SWITCH2)),$(if $(filter nx ounce,$(MAKECMDGOALS)),,both)),1)
 CLEAN_OUNCE	:=	$(if $(or $(filter 1,$(SWITCH2)),$(if $(filter nx ounce,$(MAKECMDGOALS)),,both)),1)
 
 clean:
 	@echo clean ...
+# (nx-ovlreloader's folders directly: its own make clean would need that console's devkit)
 ifeq ($(CLEAN_NX),1)
-	@rm -rf build $(TARGET).nsp $(TARGET).npdm $(TARGET).elf $(TARGET)-nx.zip
-ifneq ($(wildcard $(DEVKITPRO)/libnx/switch_rules),)
-	@$(MAKE) --no-print-directory -C $(RELOADER_DIR) clean
+	@rm -rf build $(TARGET).nsp $(TARGET).npdm $(TARGET).elf nx-ovlloader.zip ovll-nx.zip
+	@rm -rf $(RELOADER_DIR)/build $(RELOADER_DIR)/build_nro
 endif
-endif
-# Ultrahand-Reload (reload/, Switch 2) is removed here directly rather than by its own
-# clean, which left Ultrahand-Reload.nro and .nacp behind.
 ifeq ($(CLEAN_OUNCE),1)
 	@rm -rf build_switch2 nx-ovlloader-ounce.zip ovll-ounce.zip
-	@rm -rf reload/build $(addprefix reload/Ultrahand-Reload.,nro nacp elf nso npdm nsp)
+	@rm -rf $(RELOADER_DIR)/build_switch2
 endif
+	@rm -rf $(RELOADER_DIR)/out
 	@rm -rf out/ nx-ovlloader.nso ovll.nso
 endif

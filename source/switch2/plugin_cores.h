@@ -4,13 +4,13 @@
  *   Which cores and thread priorities this process may use, and where its threads go.
  *   Everything the projects assume about the signed policy kaiHEN starts its plugins
  *   under (the donor) is in this one file: the same file in every project
- *   (build-aio.sh checks that the copies match bsd_socket/plugin_cores.h).
+ *   (build-aio.sh checks that the copies match the plugin_cores.h beside it).
  *
  *   What is asked from the kernel, not assumed: the cores (InfoType_CoreMask) and the
  *   priorities (InfoType_PriorityMask). So it follows the donor by itself:
- *     - bsdsocket's policy (cores 0-7: "multicore": true in the plugin's toolbox.json, with
- *       kaihen-pr84-multicore): threads on the system's cores, helpers on any.
- *     - migration's (core 63 only: every other plugin): no real core is allowed, every
+ *     - bsdsocket's policy (cores 0-7: every plugin, with kaihen-pr84-multicore and its
+ *       LayeredFS on): threads on the system's cores, helpers on any.
+ *     - migration's (core 63 only: any other kaiHEN, or LayeredFS off): no real core is allowed, every
  *       thread is made as before (-2) and nothing is split.
  *
  *   Assumed:
