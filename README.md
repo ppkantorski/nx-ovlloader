@@ -67,7 +67,7 @@ The easiest way is the complete [Ultrahand Overlay](https://github.com/ppkantors
 2. Put the overlay menu at `/switch/.overlays/ovlmenu.ovl`. This is [Ultrahand Overlay](https://github.com/ppkantorski/Ultrahand-Overlay) for your console, or Tesla Menu on Switch 1.
 3. Restart the console. On Switch 1, the loader starts with Atmosphère. On Switch 2, start kaiHEN, which starts the loader.
 
-> **Note:** on Switch 1, nx-ovlloader requires [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere) and HOS 16.0.0 or later. Switch 2 requires [kaiHEN](https://github.com/ouncebrew/kaihen).
+> **Note:** on Switch 1, nx-ovlloader requires [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere) and HOS 16.0.0 or later. Switch 2 requires [kaiHEN](https://github.com/ouncebrew/kaihen) v1.0.0 or later.
 
 ---
 
