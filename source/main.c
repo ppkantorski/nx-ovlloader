@@ -19,6 +19,10 @@
 // more times, LOAD_RETRY_SLEEP_NS apart, before the loader goes back to the overlay menu.
 #define LOAD_RETRY_LIMIT       2
 #define LOAD_RETRY_SLEEP_NS    1000000000ULL
+// The overlay menu, when it can't be opened (missing, or locked while it is being replaced), is
+// tried this many more times. Then the loader ends for good: through nx-ovlreloader it would be
+// started again without end (at boot, enough launches to make Atmosphere abort).
+#define MENU_RETRY_LIMIT       10
 // A crash of the overlay menu this soon after the loader started is not recovered from: the
 // restart would only load the menu again (a damaged ovlmenu.ovl would restart forever).
 #define CRASH_LOOP_GUARD_NS    10000000000ULL
@@ -509,11 +513,17 @@ void loadNro(void) {
             break;
 
         if (g_runningMenu) {
-            // The menu itself: as before
+            // The menu itself
             if (R_FAILED(rc) && !badImage) {
-                // Clear flag before exiting on error
-                __atomic_clear(&g_loading, __ATOMIC_SEQ_CST);
-                exit(1);
+                if (loadRetries < MENU_RETRY_LIMIT) {
+                    loadRetries++;
+                    svcSleepThread(LOAD_RETRY_SLEEP_NS);
+                    continue;
+                }
+                // (Left behind, the next boot would take itself for a restart)
+                fsFsDeleteFile(&g_sdmc, RELOADING_FLAG_PATH);
+                svcExitProcess();
+                __builtin_unreachable();
             }
             fatalThrow(MAKERESULT(Module_HomebrewLoader, badImage ? badImage : 4));
         }
@@ -633,8 +643,9 @@ void loadNro(void) {
 }
 
 int main(int argc, char **argv) {
+    // Not supported: ends for good (exit would have nx-ovlreloader start it again, without end)
     if (hosversionBefore(9,0,0))
-        exit(1);
+        svcExitProcess();
 
     g_loaderStartTick = armGetSystemTick();
     __builtin_memcpy(g_savedTls, (u8*)armGetTls() + 0x100, 0x100);

@@ -31,6 +31,7 @@ It is based on [nx-hbloader](https://github.com/switchbrew/nx-hbloader), with an
   If the system can't give that much memory, the loader starts with a smaller heap.
 - **Crash recovery:** if an overlay crashes, the loader restarts itself and the overlay menu comes back. The exception is a menu that crashes within 10 seconds of the loader starting, so a damaged `ovlmenu.ovl` can't restart forever.
 - **Load recovery:** an overlay that is missing, incomplete or still being copied is tried twice more, a second apart. If it still won't load, or is too large for the heap, the loader goes back to the overlay menu.
+- **Missing menu:** if `ovlmenu.ovl` is missing, the loader looks for it for 10 seconds, then quits (Switch 1). On Switch 2, it waits until the file is there.
 - **Control flags:** `/config/nx-ovlloader/exit_flag.bin` makes the loader exit when the current overlay closes, and `reload_flag.bin` makes it restart. Each is deleted as soon as it's read.
 - **Auto-relaunch (Switch 1):** to restart, it uses `pmshell` to start [nx-ovlreloader](https://github.com/ppkantorski/nx-ovlreloader) (`0x420000000007E51B`), which starts nx-ovlloader again without restarting the console.
 - **Rotating NRO addresses (Switch 1):** overlays are mapped within a fixed 64 GB to 256 GB window at 2 MB alignment. A random search is only used if that window runs out.
