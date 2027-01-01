@@ -27,7 +27,7 @@
  *  Licensed under ISC
  *  Copyright (c) 2017-2018 nx-hbloader Authors
  *  Copyright (c) 2020-2023 WerWolv
- *  Copyright (c) 2024-2026 ppkantorski
+ *  Copyright (c) 2024-2027 ppkantorski
  ********************************************************************************/
 
 #include <stdarg.h>

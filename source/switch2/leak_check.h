@@ -23,7 +23,7 @@
  *   of the project's documentation and must remain intact.
  *
  *  Licensed under ISC
- *  Copyright (c) 2026 ppkantorski
+ *  Copyright (c) 2026-2027 ppkantorski
  ********************************************************************************/
 
 #ifndef NX_HBLOADER_SWITCH2_LEAK_CHECK_H

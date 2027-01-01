@@ -13,7 +13,7 @@
  *   of the project's documentation and must remain intact.
  *
  *  Licensed under ISC
- *  Copyright (c) 2026 ppkantorski
+ *  Copyright (c) 2026-2027 ppkantorski
  ********************************************************************************/
 
 #include "leak_check.h"

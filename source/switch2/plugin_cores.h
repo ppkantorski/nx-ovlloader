@@ -20,7 +20,7 @@
  *       one the policy forbids ends the process.
  *
  *  Licensed under GPLv2
- *  Copyright (c) 2026 ppkantorski
+ *  Copyright (c) 2026-2027 ppkantorski
  ********************************************************************************/
 #ifndef PLUGIN_CORES_H
 #define PLUGIN_CORES_H

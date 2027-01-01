@@ -15,7 +15,7 @@
  *
  *  Licensed under ISC
  *  Copyright (c) 2017-2018 nx-hbloader Authors
- *  Copyright (c) 2026 ppkantorski
+ *  Copyright (c) 2026-2027 ppkantorski
  ********************************************************************************/
 
 #ifndef NX_HBLOADER_SWITCH2_CONFIG_H

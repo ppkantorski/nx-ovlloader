@@ -16,7 +16,7 @@
  *
  *  Licensed under ISC
  *  Copyright (c) 2017-2018 nx-hbloader Authors
- *  Copyright (c) 2026 ppkantorski
+ *  Copyright (c) 2026-2027 ppkantorski
  ********************************************************************************/
 
 .section .text.hbloaderSwitch2Enter, "ax", %progbits
