@@ -21,7 +21,8 @@ It is based on [nx-hbloader](https://github.com/switchbrew/nx-hbloader), with an
 
   | Console | Default heap |
   |---|---|
-  | Switch 1, HOS 23.0.0+ | 10 MB |
+  | Switch 1, HOS 24.0.0+ | 6 MB |
+  | Switch 1, HOS 23.x | 10 MB |
   | Switch 1, HOS 21.0.0 to 22.x | 4 MB |
   | Switch 1, HOS 20.x | 6 MB |
   | Switch 1, HOS 19.x | 10 MB |
@@ -45,6 +46,7 @@ It is based on [nx-hbloader](https://github.com/switchbrew/nx-hbloader), with an
 
 On Switch 2, nx-ovlloader runs as a [kaiHEN](https://github.com/ouncebrew/kaihen) plugin instead of an Atmosphère sysmodule. kaiHEN starts it at boot, and its memory comes from the system pool, as on Switch 1.
 
+- **Load order:** its `toolbox.json` sets a `load_priority` of 30, so kaiHEN starts it before plugins that use the default of 50.
 - **Overlays:** only overlays built for Switch 2 are loaded (libultrahand marks them with `ULTR2` at the end of the file). Any other overlay goes back to the overlay menu.
 - **Ultrahand Reload:** starts the loader from the homebrew menu, or restarts it if it's running.
 - **Heap:** `/config/nx-ovlloader/heap_size.bin` is the loader's whole heap: 32 to 64 MB, 48 MB by default, set with Ultrahand's Overlay Memory slider. It is shared by the loader (2 MB), the overlay file and the 1080p display buffers (about 16.6 MB). The loader resizes it in place between overlays, without a restart. Values below 32 MB (such as Switch 1's 4 to 10 MB) are ignored, and values above 64 MB are capped. A larger heap always leaves the system 16 MB free.
@@ -87,7 +89,8 @@ sdmc:/
 ├── kaihen/                         ← Switch 2
 │   └── plugins/
 │       └── nx-ovlloader/
-│           └── nx-ovlloader.nso    ← kaiHEN plugin
+│           ├── nx-ovlloader.nso    ← kaiHEN plugin
+│           └── toolbox.json        ← load priority
 ├── config/
 │   └── nx-ovlloader/
 │       ├── heap_size.bin           ← heap size (Switch 1: 4 / 6 / 8 / 10 MB; Switch 2: 32 to 64 MB), written by Ultrahand

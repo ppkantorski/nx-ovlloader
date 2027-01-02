@@ -14,6 +14,7 @@
 #             atmosphere/contents/420000000007E51B/exefs.nsp      (nx-ovlreloader)
 #             switch/Ultrahand-Reload/Ultrahand-Reload.nro
 #   Switch 2: kaihen/plugins/nx-ovlloader/nx-ovlloader.nso         (kaiHEN starts it at boot)
+#             kaihen/plugins/nx-ovlloader/toolbox.json             (before the plugins at the default 50)
 #             switch/Ultrahand-Reload/Ultrahand-Reload.nro         ((re)starts it from hbmenu)
 #
 # Sources: source/ (Switch 1, as upstream nx-hbloader's layout) and source/switch2/ (the kaiHEN
@@ -58,7 +59,7 @@ TARGET		:=	nx-ovlloader
 else
 TARGET		:=	ovll
 endif
-APP_VERSION	:=	2.1.0
+APP_VERSION	:=	2.1.1
 
 # toolbox.json carries the Switch 1 version: the build keeps it in step with APP_VERSION, and
 # rewrites it only when they differ. The version must be letters, digits and . _ + -
@@ -136,6 +137,7 @@ all: $(TARGET).nso reloader
 	@rm -rf out/
 	@mkdir -p out/kaihen/plugins/$(TARGET) out/switch/Ultrahand-Reload
 	@cp $(TARGET).nso out/kaihen/plugins/$(TARGET)/$(TARGET).nso
+	@cp $(SOURCES)/toolbox.json out/kaihen/plugins/$(TARGET)/toolbox.json
 	@cp $(RELOADER_DIR)/out/switch/Ultrahand-Reload/Ultrahand-Reload.nro out/switch/Ultrahand-Reload/
 	@echo "built ... out/ (Switch 2)"
 

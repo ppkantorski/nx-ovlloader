@@ -153,7 +153,9 @@ void __appInit(void) {
         
         // Default values if no valid config found
         if (g_appletHeapSize == 0) {
-            if (hosversionAtLeast(23, 0, 0)) {
+            if (hosversionAtLeast(24, 0, 0)) {
+                g_appletHeapSize = 0x600000;  // 6MB for HOS 24.0.0+ (until its free memory is known)
+            } else if (hosversionAtLeast(23, 0, 0)) {
                 g_appletHeapSize = 0xA00000;  // 10MB for HOS 23.0.0+
             } else if (hosversionAtLeast(21, 0, 0)) {
                 g_appletHeapSize = 0x400000;  // 4MB for HOS 21.0.0+
