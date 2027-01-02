@@ -96,6 +96,13 @@ ifeq ($(SWITCH2),1)
 BUILD		:=	build_switch2
 SOURCES		:=	source/switch2
 
+# The tools by their full paths: macOS's make 3.81 looks them up in the shell's PATH, not in
+# the one the rules set
+ifeq ($(notdir $(CC)),$(CC))
+CC		:=	$(DEVKITPRO)/devkitA64/bin/$(CC)
+endif
+ELF2NSO		:=	$(DEVKITPRO)/tools/bin/elf2nso
+
 ARCH		:=	$(SWITCH2_CPU) -mtp=soft -fPIE
 CFLAGS		:=	-g -Wall -Wextra -Wno-unused-parameter -O2 -ffunction-sections -fdata-sections \
 			$(ARCH) $(CPPFLAGS) -I$(LIBNX)/include -DVERSION=\"v$(APP_VERSION)\" -DNDEBUG
@@ -165,7 +172,7 @@ $(BUILD)/$(TARGET).elf: $(OFILES)
 	@$(LD) $(LDFLAGS) $(OFILES) $(LIBDIRS) $(LIBS) -o $@
 
 $(TARGET).nso: $(BUILD)/$(TARGET).elf
-	@elf2nso $< $@
+	@$(ELF2NSO) $< $@
 	@echo built ... $(notdir $@)
 
 -include $(OFILES:.o=.d)
